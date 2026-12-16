@@ -118,6 +118,7 @@ async function generateWithGroq(model: string, instructions: string, prompt: str
   const result = await generateText({
     model: groq(model),
     maxOutputTokens: 12000,
+    maxRetries: 0,
     system: instructions,
     prompt,
   });
@@ -209,14 +210,21 @@ export async function POST(req: Request) {
     const limited = await reserveAiRequest(identity.uid);
     if (limited) return limited;
 
+    // Bound provider calls including fallback and repair attempts.
+    let remainingCalls = 3;
+    const call = async <T,>(work: () => Promise<T>): Promise<T> => {
+      if (remainingCalls <= 0) throw new Error("AI request call budget exhausted.");
+      remainingCalls--;
+      return work();
+    };
     let lastError: unknown = null;
 
     if (process.env.OPENAI_API_KEY) {
       try {
         console.log(`ForgeAI using ${ASTRA_MODEL}`);
         const result = await qualityPipeline(
-          () => generateWithAstra(SYSTEM_PROMPT, prompt),
-          repairHtmlWithAstra
+          () => call(() => generateWithAstra(SYSTEM_PROMPT, prompt)),
+          (html, errors) => call(() => repairHtmlWithAstra(html, errors))
         );
 
         return Response.json({
@@ -246,8 +254,8 @@ export async function POST(req: Request) {
       try {
         console.log(`ForgeAI fallback model: ${model}`);
         const result = await qualityPipeline(
-          () => generateWithGroq(model, SYSTEM_PROMPT, prompt),
-          (html, errors) => repairHtmlWithGroq(model, html, errors)
+          () => call(() => generateWithGroq(model, SYSTEM_PROMPT, prompt)),
+          (html, errors) => call(() => repairHtmlWithGroq(model, html, errors))
         );
 
         return Response.json({
