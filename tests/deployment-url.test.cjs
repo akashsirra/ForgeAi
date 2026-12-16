@@ -1,6 +1,15 @@
-import assert from "node:assert/strict";
-import { test } from "node:test";
-import { verifiedDeploymentUrl } from "../lib/deployment-url.ts";
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const { test } = require("node:test");
+const ts = require("typescript");
+
+const source = fs.readFileSync("lib/deployment-url.ts", "utf8");
+const { outputText } = ts.transpileModule(source, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+});
+const validator = {};
+new Function("exports", outputText)(validator);
+const { verifiedDeploymentUrl } = validator;
 
 test("preserves Vercel deployment roots returned by ForgeAI", () => {
   assert.equal(verifiedDeploymentUrl("https://forge-demo-123.vercel.app"), "https://forge-demo-123.vercel.app/");
