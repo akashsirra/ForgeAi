@@ -1,3 +1,4 @@
+import { requireAiUser } from "../../../lib/ai-auth";
 import { groq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 import { cleanHtml, hardenHtml, validateHtml } from "../../../lib/site-quality";
@@ -184,6 +185,9 @@ async function qualityPipeline(
 }
 
 export async function POST(req: Request) {
+  const denied = await requireAiUser(req);
+  if (denied) return denied;
+
   try {
     const body = await req.json();
     const prompt = body?.prompt;
@@ -228,7 +232,7 @@ export async function POST(req: Request) {
       return Response.json(
         {
           error: "ForgeAI's primary AI provider failed and no Groq fallback is configured.",
-          details: lastError instanceof Error ? lastError.message : undefined,
+
         },
         { status: 503 }
       );
@@ -258,14 +262,14 @@ export async function POST(req: Request) {
     return Response.json(
       {
         error: "ForgeAI could not produce a valid website this time. Please try again with a more specific prompt.",
-        details: lastError instanceof Error ? lastError.message : undefined,
+
       },
       { status: 503 }
     );
   } catch (error) {
     console.error("FORGEAI API ERROR:", error);
     return Response.json(
-      { error: error instanceof Error ? error.message : "AI generation failed." },
+      { error: "AI generation failed. Please try again." },
       { status: 500 }
     );
   }
