@@ -23,8 +23,8 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: AI authorization regression tests
-        run: node --test tests/ai-auth.test.cjs
+      - name: AI authorization and quota regression tests
+        run: node --test tests/*.test.cjs
 
       - name: Production build
         run: npm run build
