@@ -264,53 +264,37 @@ export default function Home() {
     try {
       setError("");
 
-      const idToken = await user.getIdToken();
+      // Persist content first; only Firebase Admin may write deployment metadata.
+      const name = prompt.trim().slice(0, 40) || "Untitled ForgeAI Project";
+      let projectId = currentProjectId;
+      const now = new Date().toISOString();
+      if (projectId) {
+        await updateDoc(doc(db, "projects", projectId), {
+          name, prompt, html, updatedAt: now,
+        });
+      } else {
+        const saved = await addDoc(collection(db, "projects"), {
+          name, prompt, html, userId: user.uid, createdAt: now, updatedAt: now,
+        });
+        projectId = saved.id;
+        setCurrentProjectId(projectId);
+      }
 
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/deploy", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ html, projectId: currentProjectId, name: prompt.trim().slice(0, 60) }),
+        body: JSON.stringify({ html, projectId, name }),
       });
-
       const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || "Deployment failed.");
+      if (!res.ok) throw new Error(data.error || "Deployment failed.");
+      if (!data.success || typeof data.url !== "string" ||
+          !/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(data.url)) {
+        throw new Error("Deployment did not return a verified website URL.");
       }
-
-      if (!data.success || !data.url) {
-        throw new Error(
-          data.error ||
-          "Deployment was accepted but no website URL was returned."
-        );
-      }
-
-      if (currentProjectId) {
-        await updateDoc(doc(db, "projects", currentProjectId), {
-          deploymentUrl: data.url,
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
-        const name =
-          prompt.trim().slice(0, 40) || "Untitled ForgeAI Project";
-
-        const newProject = await addDoc(collection(db, "projects"), {
-          name,
-          prompt,
-          html,
-          userId: user.uid,
-          deploymentUrl: data.url,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-
-        setCurrentProjectId(newProject.id);
-      }
-
-      // Open only after the deployment API has explicitly succeeded.
       window.location.href = data.url;
     } catch (err) {
       console.error(err);
