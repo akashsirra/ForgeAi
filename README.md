@@ -41,3 +41,11 @@ No complicated design tools. Just describe it and build.
 If you like ForgeAI, consider giving the repository a ⭐ on GitHub.
 
 Built with ⚒️ by Akash Sirra
+
+## Operational safeguards
+
+- Sign in is required for generation and editing. The server reserves a shared daily allowance of 10 requests per user by default (UTC); configure `FORGEAI_DAILY_AI_LIMIT` to change it. Failed provider attempts may consume a reservation. This is not a global spend cap.
+- Before releasing, verify the live Firestore rules deny all client reads and writes under `/aiUsage/{document=**}` and prevent users from altering billing entitlements or other users' projects. Firebase Admin manages counters via transactions. Do not deploy permissive catch-all rules.
+- Download HTML works independently of hosting. Generated HTML is untrusted; inspect it before publishing or opening it outside the sandbox.
+- Hosted deployment requires a dedicated, static-only Vercel project with no application secrets, separate from the builder. Set `VERCEL_PROJECT_ID` to the builder ID and `FORGEAI_SITE_PROJECT_ID` / `FORGEAI_SITE_PROJECT_NAME` to the reviewed hosting project. Without a separate configuration, the deployment API refuses the request. Only preview URLs are returned, after Vercel reports READY. Preview access depends on the project's deployment protection settings. No paid resources should be enabled without owner approval.
+- Test with `node --test tests/*.test.cjs` and `npm run build`.
