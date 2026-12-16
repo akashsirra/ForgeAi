@@ -32,6 +32,7 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [buildStage, setBuildStage] = useState(0);
   const [editing, setEditing] = useState(false);
+  const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
   const [showProjects, setShowProjects] = useState(false);
@@ -248,6 +249,7 @@ export default function Home() {
   }
 
   async function deploy() {
+    if (deploying || loading || editing) return;
     if (!html) {
       setError("Build a website before deploying.");
       return;
@@ -258,6 +260,7 @@ export default function Home() {
       return;
     }
 
+    setDeploying(true);
     try {
       setError("");
 
@@ -269,7 +272,7 @@ export default function Home() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ html }),
+        body: JSON.stringify({ html, projectId: currentProjectId, name: prompt.trim().slice(0, 60) }),
       });
 
       const data = await res.json();
@@ -312,6 +315,8 @@ export default function Home() {
     } catch (err) {
       console.error(err);
       setError(err instanceof Error ? err.message : "Deployment failed.");
+    } finally {
+      setDeploying(false);
     }
   }
 
@@ -548,10 +553,10 @@ export default function Home() {
 
           <button
             onClick={deploy}
-            disabled={!html}
+            disabled={!html || deploying || loading || editing}
             className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-black disabled:cursor-not-allowed disabled:opacity-40"
           >
-            🚀 Deploy
+            {deploying ? "Deploying..." : "🚀 Deploy"}
           </button>
         </div>
       </header>
