@@ -41,11 +41,15 @@ function makeProjectSlug(name: string, suffix: string) {
   return `${base || "forgeai-site"}-${suffix.slice(0, 6)}`;
 }
 
-async function updateProjectDeployment(projectId: string, values: Record<string, unknown>) {
+async function updateProjectDeployment(projectId: string, userId: string, values: Record<string, unknown>) {
   try {
-    await getAdminDb().collection("projects").doc(projectId).update({
-      ...values,
-      updatedAt: new Date().toISOString(),
+    const db = getAdminDb();
+    const ref = db.collection("projects").doc(projectId);
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      if (snapshot.exists && snapshot.data()?.userId === userId) {
+        transaction.update(ref, { ...values, updatedAt: new Date().toISOString() });
+      }
     });
   } catch (error) {
     console.error("Could not update project deployment metadata:", error);
@@ -101,6 +105,7 @@ async function enforceDeploymentPlan(userId: string) {
 export async function POST(req: Request) {
   let projectId: string | null = null;
   let deploymentRecordId: string | null = null;
+  let authenticatedUid: string | null = null;
 
   try {
     const token = process.env.VERCEL_TOKEN;
@@ -125,6 +130,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Invalid or expired authentication token." }, { status: 401 });
     }
 
+    authenticatedUid = decodedToken.uid;
     const access = await enforceDeploymentPlan(decodedToken.uid);
     if (!access.allowed) {
       return NextResponse.json(
@@ -152,7 +158,7 @@ export async function POST(req: Request) {
 
     const html = requestData.html;
     const requestedProjectId = typeof requestData.projectId === "string" ? requestData.projectId : null;
-    if (requestedProjectId && !/^[A-Za-z0-9_-]{1,128}$/.test(requestedProjectId)) {
+    if (!requestedProjectId || !/^[A-Za-z0-9_-]{1,128}$/.test(requestedProjectId)) {
       return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
     }
 
@@ -203,7 +209,7 @@ export async function POST(req: Request) {
     });
 
     if (projectId) {
-      await updateProjectDeployment(projectId, {
+      await updateProjectDeployment(projectId, authenticatedUid!, {
         slug: projectSlug,
         deploymentStatus: "deploying",
         deploymentError: null,
@@ -231,14 +237,14 @@ export async function POST(req: Request) {
       data = JSON.parse(deploymentText);
     } catch {
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: "Vercel returned an invalid response." });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentError: "Vercel returned an invalid response." });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentError: "Vercel returned an invalid response." });
       return NextResponse.json({ error: `Vercel returned an invalid response (${deploymentResponse.status}).` }, { status: 502 });
     }
 
     if (!deploymentResponse.ok) {
       const message = data?.error?.message || `Vercel deployment failed (${deploymentResponse.status}).`;
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: message });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentError: message });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentError: message });
       return NextResponse.json({ error: message }, { status: deploymentResponse.status });
     }
 
@@ -268,26 +274,27 @@ export async function POST(req: Request) {
         ? "Vercel failed to build the deployment."
         : "Vercel accepted the deployment but did not return a usable URL yet.";
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", deploymentId: data.id || null, error: deploymentError });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentId: data.id || null, deploymentError });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentId: data.id || null, deploymentError });
       return NextResponse.json({ error: deploymentError, deploymentId: data.id || null, readyState: data.readyState || data.status || null }, { status: 502 });
     }
 
-    await updateDeploymentRecord(deploymentRecordId, {
-      status: "live",
-      deploymentId: data.id || null,
-      deploymentUrl,
-      error: null,
-    });
-
-    if (projectId) {
-      await updateProjectDeployment(projectId, {
-        slug: projectSlug,
-        deploymentStatus: "live",
-        deploymentId: data.id || null,
-        deploymentUrl,
-        deploymentError: null,
+    // Commit canonical metadata together, rechecking ownership in case the
+    // project was deleted or replaced while the hosting provider was building.
+    const projectRef = db.collection("projects").doc(requestedProjectId);
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(projectRef);
+      if (!snapshot.exists || snapshot.data()?.userId !== decodedToken.uid) {
+        throw new Error("Project ownership changed during deployment.");
+      }
+      const updatedAt = new Date().toISOString();
+      transaction.update(deploymentRef, {
+        status: "live", deploymentId: data.id || null, deploymentUrl, error: null, updatedAt,
       });
-    }
+      transaction.update(projectRef, {
+        slug: projectSlug, deploymentStatus: "live", deploymentId: data.id || null,
+        deploymentUrl, deploymentError: null, updatedAt,
+      });
+    });
 
     return NextResponse.json({
       success: true,
@@ -314,8 +321,8 @@ export async function POST(req: Request) {
       });
     }
 
-    if (projectId) {
-      await updateProjectDeployment(projectId, {
+    if (projectId && authenticatedUid) {
+      await updateProjectDeployment(projectId, authenticatedUid, {
         deploymentStatus: "failed",
         deploymentError: error instanceof Error && error.name === "AbortError" ? "Deployment service timed out." : "Unable to deploy the website.",
       });
