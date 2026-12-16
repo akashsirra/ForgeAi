@@ -24,13 +24,15 @@ test("quota configuration is bounded", () => {
 });
 
 test("quota reserves atomically and rejects after the limit", async () => {
-  let used = 0;
+  const counters = new Map();
   const old = process.env.FORGEAI_DAILY_AI_LIMIT;
+  const oldGlobal = process.env.FORGEAI_GLOBAL_DAILY_AI_LIMIT;
   process.env.FORGEAI_DAILY_AI_LIMIT = "2";
-  const reference = { collection: () => reference, doc: () => reference };
-  const db = { collection: () => reference, runTransaction: async (work) => work({
-    get: async () => ({ data: () => ({ used }) }),
-    set: (_, value) => { used = value.used; },
+  process.env.FORGEAI_GLOBAL_DAILY_AI_LIMIT = "3";
+  const ref = (path) => ({ path, collection: (id) => ref(path + "/" + id), doc: (id) => ref(path + "/" + id) });
+  const db = { collection: (id) => ref(id), runTransaction: async (work) => work({
+    get: async (r) => ({ data: () => ({ used: counters.get(r.path) ?? 0 }) }),
+    set: (r, value) => { counters.set(r.path, value.used); },
   }) };
   try {
     const { reserveAiRequest } = loadUsage(() => db);
@@ -39,10 +41,14 @@ test("quota reserves atomically and rejects after the limit", async () => {
     const blocked = await reserveAiRequest("test-user");
     assert.equal(blocked.status, 429);
     assert.ok(Number(blocked.headers.get("Retry-After")) > 0);
-    assert.equal(used, 2);
+    assert.equal(await reserveAiRequest("another-user"), null);
+    assert.equal((await reserveAiRequest("third-user")).status, 429);
+    assert.equal([...counters.entries()].find(([key]) => key.startsWith("aiGlobalUsage/"))[1], 3);
   } finally {
     if (old === undefined) delete process.env.FORGEAI_DAILY_AI_LIMIT;
     else process.env.FORGEAI_DAILY_AI_LIMIT = old;
+    if (oldGlobal === undefined) delete process.env.FORGEAI_GLOBAL_DAILY_AI_LIMIT;
+    else process.env.FORGEAI_GLOBAL_DAILY_AI_LIMIT = oldGlobal;
   }
 });
 
