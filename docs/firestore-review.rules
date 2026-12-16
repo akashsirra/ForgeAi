@@ -1,35 +1,42 @@
-// REVIEW REQUIRED: compare with the currently deployed rules before applying.
-// This is a candidate policy, not a deployed or emulator-tested configuration.
+// PHASE TWO: review only. Apply only after app rollout and emulator tests.
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() {
-      return request.auth != null;
-    }
     function ownsProject(data) {
-      return signedIn() && data.userId == request.auth.uid;
+      return request.auth != null && data.userId == request.auth.uid;
     }
-    function validProject(data) {
+    function validContent(data) {
       return data.userId is string &&
         data.name is string && data.name.size() <= 200 &&
         data.prompt is string && data.prompt.size() <= 6000 &&
         data.html is string && data.html.size() <= 900000;
     }
+    // Shape check only, not a server-trusted timestamp.
+    function validIsoShape(value) {
+      return value is string &&
+        value.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$');
+    }
     match /projects/{projectId} {
       allow read, delete: if ownsProject(resource.data);
       allow create: if ownsProject(request.resource.data) &&
-        validProject(request.resource.data) &&
+        validContent(request.resource.data) &&
+        request.resource.data.keys().hasAll([
+          'userId', 'name', 'prompt', 'html', 'createdAt', 'updatedAt'
+        ]) &&
         request.resource.data.keys().hasOnly([
-          'userId', 'name', 'prompt', 'html', 'createdAt', 'updatedAt', 'deploymentUrl'
-        ]);
+          'userId', 'name', 'prompt', 'html', 'createdAt', 'updatedAt'
+        ]) &&
+        validIsoShape(request.resource.data.createdAt) &&
+        validIsoShape(request.resource.data.updatedAt);
       allow update: if ownsProject(resource.data) &&
         ownsProject(request.resource.data) &&
-        validProject(request.resource.data) &&
+        validContent(request.resource.data) &&
         request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-          'name', 'prompt', 'html', 'updatedAt', 'deploymentUrl'
-        ]);
+          'name', 'prompt', 'html', 'updatedAt'
+        ]) &&
+        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['updatedAt']) ||
+          validIsoShape(request.resource.data.get('updatedAt', null)));
     }
-    // All counters, billing and deployment records are managed by Firebase Admin.
     match /aiUsage/{document=**} {
       allow read, write: if false;
     }
