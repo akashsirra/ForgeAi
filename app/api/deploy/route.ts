@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getAdminAuth, getAdminDb } from "../../../lib/firebase-admin";
-import { FREE_DEPLOYMENTS_PER_MONTH } from "../../../lib/billing";
+import { FREE_DEPLOYMENTS_PER_MONTH, hasVerifiedPro } from "../../../lib/billing";
 import { createHash } from "node:crypto";
 
 const VERCEL_API = "https://api.vercel.com";
@@ -161,8 +161,7 @@ export async function POST(req: Request) {
       if (!owned.exists || owned.data()?.userId !== decodedToken.uid) return { kind: "forbidden" as const };
       if (existing.exists) return { kind: "existing" as const, data: existing.data() };
       const account = billing.data();
-      const pro = Boolean(process.env.STRIPE_PRICE_ID && account?.plan === "pro" &&
-        ["active", "trialing"].includes(account.subscriptionStatus));
+      const pro = hasVerifiedPro(account);
       const used = usage.data()?.used ?? 0;
       const global = total.data()?.used ?? 0;
       if (!Number.isSafeInteger(used) || used < 0 || used >= (pro ? 10 : FREE_DEPLOYMENTS_PER_MONTH) ||
