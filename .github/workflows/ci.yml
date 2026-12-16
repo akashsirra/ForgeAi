@@ -2,7 +2,7 @@ name: ForgeAI CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, fix/forgeai-completion]
   pull_request:
     branches: [main]
 
@@ -22,6 +22,9 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: AI authorization regression tests
+        run: node --test tests/ai-auth.test.cjs
 
       - name: Production build
         run: npm run build
