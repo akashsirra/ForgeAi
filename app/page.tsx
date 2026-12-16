@@ -13,6 +13,7 @@ import {
   where,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
+import { downloadWebsite } from "../lib/download-website";
 
 type Project = {
   id: string;
@@ -506,6 +507,8 @@ export default function Home() {
               >
                 ↪️ Redo
               </button>
+
+              <button onClick={() => downloadWebsite(html, prompt.slice(0, 60))} className="rounded-lg border border-zinc-700 px-3 py-2 text-sm hover:bg-zinc-900">Download HTML</button>
 
               <button
                 onClick={saveProject}
