@@ -3,9 +3,9 @@ import { NextResponse } from "next/server";
 export async function GET() {
   const configured = {
     ai: Boolean(process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY),
-    deployment: Boolean(process.env.VERCEL_TOKEN && process.env.VERCEL_PROJECT_ID &&
+    deployment: Boolean(process.env.VERCEL_TOKEN && process.env.FORGEAI_BUILDER_PROJECT_ID &&
       process.env.FORGEAI_SITE_PROJECT_ID && process.env.FORGEAI_SITE_PROJECT_NAME &&
-      process.env.VERCEL_PROJECT_ID !== process.env.FORGEAI_SITE_PROJECT_ID),
+      process.env.FORGEAI_BUILDER_PROJECT_ID !== process.env.FORGEAI_SITE_PROJECT_ID),
     billing: Boolean(
       process.env.STRIPE_SECRET_KEY &&
         process.env.STRIPE_PRICE_ID &&
