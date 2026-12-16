@@ -148,6 +148,17 @@ export async function POST(req: Request) {
       projectSlug = makeProjectSlug(projectName, projectId);
     }
 
+    // Verify the configured hosting project with the actual server token before reserving quota.
+    const accessResponse = await vercelRequest(getConfiguredVercelPath(`/v9/projects/${encodeURIComponent(configuredProjectId)}`), token);
+    if (!accessResponse.ok) {
+      console.warn("ForgeAI hosting preflight rejected", { status: accessResponse.status });
+      return NextResponse.json({ error: "Website hosting is temporarily unavailable. The hosting administrator must verify the Vercel connection. Your HTML is still saved and exportable." }, { status: 503 });
+    }
+    const hostingProject = await accessResponse.json();
+    if (hostingProject.id !== configuredProjectId || hostingProject.name !== siteProjectName || hostingProject.id === builderProjectId) {
+      return NextResponse.json({ error: "Hosted deployment is not configured safely. Download your HTML instead." }, { status: 503 });
+    }
+
     // Quota and deployment record are committed atomically before external work.
     // Failed/unknown attempts consume quota: no automatic retry or refund.
     const monthRef = db.collection("deploymentUsage").doc(decodedToken.uid).collection("months").doc(month);
@@ -159,7 +170,20 @@ export async function POST(req: Request) {
         tx.get(db.collection("users").doc(decodedToken.uid)),
       ]);
       if (!owned.exists || owned.data()?.userId !== decodedToken.uid) return { kind: "forbidden" as const };
-      if (existing.exists) return { kind: "existing" as const, data: existing.data() };
+      if (existing.exists) {
+        const record = existing.data();
+        // A single retry is permitted for an explicit provider authorization rejection,
+        // including the legacy error, but never for timeouts or ambiguous deployments.
+        if (record?.userId === decodedToken.uid && record.projectId === requestedProjectId &&
+            record.status === "failed" && !record.deploymentId && record.authorizationRetryUsed !== true &&
+            (record.errorCode === "provider_authorization" || record.error === "Not authorized")) {
+          const now = new Date().toISOString();
+          tx.update(deploymentRef, { status: "deploying", error: null, errorCode: null, authorizationRetryUsed: true, updatedAt: now });
+          tx.update(projectRef, { deploymentStatus: "deploying", deploymentError: null, updatedAt: now });
+          return { kind: "reserved" as const, plan: hasVerifiedPro(billing.data()) ? "pro" : "free" };
+        }
+        return { kind: "existing" as const, data: record };
+      }
       const account = billing.data();
       const pro = hasVerifiedPro(account);
       const used = usage.data()?.used ?? 0;
@@ -215,10 +239,12 @@ export async function POST(req: Request) {
     }
 
     if (!deploymentResponse.ok) {
-      const message = data?.error?.message || `Vercel deployment failed (${deploymentResponse.status}).`;
-      await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: message });
+      const authorization = deploymentResponse.status === 401 || deploymentResponse.status === 403;
+      const message = authorization ? "Website hosting authorization failed. The hosting administrator must verify the Vercel connection." : "Website hosting provider rejected the deployment. Your HTML is still available to export.";
+      console.warn("ForgeAI hosting request rejected", { status: deploymentResponse.status });
+      await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: message, errorCode: authorization ? "provider_authorization" : "provider_rejected" });
       if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentError: message });
-      return NextResponse.json({ error: message }, { status: deploymentResponse.status });
+      return NextResponse.json({ error: message }, { status: 502 });
     }
 
     const readyUrl = (result: { readyState?: string; url?: unknown }) =>
