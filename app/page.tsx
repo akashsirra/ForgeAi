@@ -186,7 +186,8 @@ export default function Home() {
   }
 
   async function build() {
-    if (!prompt.trim()) return;
+    if (!prompt.trim() || loading || authLoading) return;
+    if (!user) { setError("Sign in to build your website."); return; }
 
     setLoading(true);
     setBuildStage(1);
@@ -197,10 +198,12 @@ export default function Home() {
     const stageTimer3 = setTimeout(() => setBuildStage(4), 2500);
 
     try {
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ prompt }),
       });
@@ -304,16 +307,19 @@ export default function Home() {
   }
 
   async function edit() {
-    if (!html || !instruction.trim()) return;
+    if (!html || !instruction.trim() || editing || authLoading) return;
+    if (!user) { setError("Sign in to edit your website."); return; }
 
     setEditing(true);
     setError("");
 
     try {
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/edit", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           html,
