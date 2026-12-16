@@ -158,32 +158,15 @@ async function qualityPipeline(
 
   console.warn("ForgeAI quality repair required:", originalQuality.errors);
 
-  let repairedHtml = hardenHtml(await repair(originalHtml, originalQuality.errors));
-  let repairedQuality = validateHtml(repairedHtml);
-
-  if (!repairedQuality.valid) {
-    console.warn("ForgeAI first repair still failed:", repairedQuality.errors);
-    repairedHtml = hardenHtml(await repair(repairedHtml || originalHtml, repairedQuality.errors));
-    repairedQuality = validateHtml(repairedHtml);
-  }
+  // One repair at most, reserving the third call for a different model.
+  const repairedHtml = hardenHtml(await repair(originalHtml, originalQuality.errors));
+  const repairedQuality = validateHtml(repairedHtml);
 
   if (repairedQuality.valid) {
-    return {
-      html: repairedHtml,
-      qualityChecked: true,
-      warnings: repairedQuality.warnings,
-    };
+    return { html: repairedHtml, qualityChecked: true, warnings: repairedQuality.warnings };
   }
 
-  if (originalHtml.length >= 1200 && originalQuality.errors.length <= 2) {
-    return {
-      html: originalHtml,
-      qualityChecked: false,
-      warnings: [...originalQuality.warnings, ...repairedQuality.errors],
-    };
-  }
-
-  throw new Error(`HTML quality control failed: ${repairedQuality.errors.join(", ")}`);
+  throw new Error("HTML quality control failed: " + repairedQuality.errors.join(", "));
 }
 
 export async function POST(req: Request) {
@@ -217,7 +200,13 @@ export async function POST(req: Request) {
       remainingCalls--;
       return work();
     };
-    let lastError: unknown = null;
+    let rateLimited = false;
+    const reportFailure = (model: string, error: unknown) => {
+      const status = typeof error === "object" && error !== null && "statusCode" in error ? Number(error.statusCode) : 0;
+      rateLimited ||= status === 429;
+      // Never log provider response objects, which can contain prompts or request headers.
+      console.warn("ForgeAI provider attempt failed", { model, status: status || undefined, kind: status === 429 ? "rate_limit" : "provider_or_quality" });
+    };
 
     if (process.env.OPENAI_API_KEY) {
       try {
@@ -235,8 +224,7 @@ export async function POST(req: Request) {
           provider: "openai",
         });
       } catch (error) {
-        lastError = error;
-        console.error("ForgeAI Astra path failed; falling back to Groq:", error);
+        reportFailure(ASTRA_MODEL, error);
       }
     }
 
@@ -251,6 +239,7 @@ export async function POST(req: Request) {
     }
 
     for (const model of GROQ_MODELS) {
+      if (remainingCalls <= 0) break;
       try {
         console.log(`ForgeAI fallback model: ${model}`);
         const result = await qualityPipeline(
@@ -266,20 +255,19 @@ export async function POST(req: Request) {
           provider: "groq",
         });
       } catch (error) {
-        lastError = error;
-        console.error(`ForgeAI ${model} failed:`, error);
+        reportFailure(model, error);
       }
     }
 
     return Response.json(
       {
-        error: "ForgeAI could not produce a valid website this time. Please try again with a more specific prompt.",
+        error: rateLimited ? "The AI provider is temporarily busy. Please try again in about a minute." : "ForgeAI could not produce a complete website this time. Please try again.",
 
       },
-      { status: 503 }
+      { status: rateLimited ? 429 : 503, ...(rateLimited ? { headers: { "Retry-After": "60" } } : {}) }
     );
   } catch (error) {
-    console.error("FORGEAI API ERROR:", error);
+    console.error("FORGEAI API ERROR");
     return Response.json(
       { error: "AI generation failed. Please try again." },
       { status: 500 }
