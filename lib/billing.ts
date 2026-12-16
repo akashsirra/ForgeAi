@@ -20,20 +20,24 @@ export function getAppUrl(_request?: Request) {
   return url.origin;
 }
 
+export function hasVerifiedPro(data?: Record<string, unknown>): boolean {
+  return Boolean(process.env.STRIPE_PRICE_ID && data?.verifiedStripePriceId === process.env.STRIPE_PRICE_ID &&
+    data.verifiedStripeLiveMode === true && data.plan === "pro" &&
+    (data.subscriptionStatus === "active" || data.subscriptionStatus === "trialing") &&
+    typeof data.currentPeriodEnd === "number" && data.currentPeriodEnd > Date.now() / 1000);
+}
+
 export async function getBillingStatus(userId: string): Promise<BillingStatus> {
   const snapshot = await getAdminDb().collection("users").doc(userId).get();
   const data = snapshot.data();
   const status = data?.subscriptionStatus;
 
-  if (process.env.STRIPE_PRICE_ID && data?.verifiedStripePriceId === process.env.STRIPE_PRICE_ID &&
-      data?.verifiedStripeLiveMode === true && data?.plan === "pro" &&
-      ["active", "trialing"].includes(status) &&
-      typeof data.currentPeriodEnd === "number" && data.currentPeriodEnd > Date.now() / 1000) {
+  if (hasVerifiedPro(data)) {
     return {
       plan: "pro",
-      status,
-      subscriptionId: data.subscriptionId,
-      currentPeriodEnd: data.currentPeriodEnd ?? null,
+      status: status as "active" | "trialing",
+      subscriptionId: data?.subscriptionId,
+      currentPeriodEnd: data?.currentPeriodEnd ?? null,
     };
   }
 
