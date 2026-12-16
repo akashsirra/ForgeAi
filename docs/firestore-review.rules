@@ -1,0 +1,46 @@
+// REVIEW REQUIRED: compare with the currently deployed rules before applying.
+// This is a candidate policy, not a deployed or emulator-tested configuration.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() {
+      return request.auth != null;
+    }
+    function ownsProject(data) {
+      return signedIn() && data.userId == request.auth.uid;
+    }
+    function validProject(data) {
+      return data.userId is string &&
+        data.name is string && data.name.size() <= 200 &&
+        data.prompt is string && data.prompt.size() <= 6000 &&
+        data.html is string && data.html.size() <= 900000;
+    }
+    match /projects/{projectId} {
+      allow read, delete: if ownsProject(resource.data);
+      allow create: if ownsProject(request.resource.data) &&
+        validProject(request.resource.data) &&
+        request.resource.data.keys().hasOnly([
+          'userId', 'name', 'prompt', 'html', 'createdAt', 'updatedAt', 'deploymentUrl'
+        ]);
+      allow update: if ownsProject(resource.data) &&
+        ownsProject(request.resource.data) &&
+        validProject(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'name', 'prompt', 'html', 'updatedAt', 'deploymentUrl'
+        ]);
+    }
+    // All counters, billing and deployment records are managed by Firebase Admin.
+    match /aiUsage/{document=**} {
+      allow read, write: if false;
+    }
+    match /users/{document=**} {
+      allow read, write: if false;
+    }
+    match /deployments/{document=**} {
+      allow read, write: if false;
+    }
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
