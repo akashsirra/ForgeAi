@@ -37,6 +37,8 @@ export default function ProjectWorkspace() {
 
     async function load() {
       try {
+        await auth.authStateReady();
+        if (cancelled) return;
         const user = auth.currentUser;
 
         if (!user) {
@@ -69,7 +71,7 @@ export default function ProjectWorkspace() {
         console.error(err);
         setError("Could not load project.");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
