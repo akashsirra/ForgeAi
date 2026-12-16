@@ -6,6 +6,12 @@ export function dailyAiLimit(value = process.env.FORGEAI_DAILY_AI_LIMIT): number
   return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 100 ? parsed : 10;
 }
 
+export function globalAiLimit(value = process.env.FORGEAI_GLOBAL_DAILY_AI_LIMIT): number {
+  if (!value) return 20;
+  const parsed = Number(value);
+  return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1000 ? parsed : 20;
+}
+
 // A shared UTC-day budget for generation and editing. Transactions prevent
 // parallel requests from exceeding the same user's quota.
 export async function reserveAiRequest(uid: string): Promise<Response | null> {
@@ -14,11 +20,15 @@ export async function reserveAiRequest(uid: string): Promise<Response | null> {
     const limit = dailyAiLimit();
     const db = getAdminDb();
     const ref = db.collection("aiUsage").doc(uid).collection("days").doc(day);
+    const globalRef = db.collection("aiUsage").doc("global-budget-v1").collection("days").doc(day);
     const allowed = await db.runTransaction(async (transaction) => {
-      const snapshot = await transaction.get(ref);
+      const [snapshot, globalSnapshot] = await Promise.all([transaction.get(ref), transaction.get(globalRef)]);
       const used = snapshot.data()?.used ?? 0;
-      if (!Number.isSafeInteger(used) || used < 0 || used >= limit) return false;
+      const total = globalSnapshot.data()?.used ?? 0;
+      if (!Number.isSafeInteger(used) || used < 0 || used >= limit ||
+          !Number.isSafeInteger(total) || total < 0 || total >= globalAiLimit()) return false;
       transaction.set(ref, { used: used + 1, day }, { merge: true });
+      transaction.set(globalRef, { used: total + 1, day }, { merge: true });
       return true;
     });
     if (!allowed) {
