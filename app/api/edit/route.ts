@@ -6,7 +6,7 @@ import { cleanHtml, hardenHtml, validateHtml } from "../../../lib/site-quality";
 
 const MODELS = [
   "openai/gpt-oss-120b",
-  "qwen/qwen3.8-27b",
+  "openai/gpt-oss-20b",
 ];
 
 const SYSTEM_PROMPT = `
@@ -96,9 +96,16 @@ export async function POST(req: Request) {
       remainingCalls--;
       return work();
     };
-    let lastError: unknown = null;
+    let rateLimited = false;
+    const reportFailure = (model: string, error: unknown) => {
+      const status = typeof error === "object" && error !== null && "statusCode" in error ? Number(error.statusCode) : 0;
+      rateLimited ||= status === 429;
+      // Never log provider response objects, which can contain prompts or request headers.
+      console.warn("ForgeAI provider attempt failed", { model, status: status || undefined, kind: status === 429 ? "rate_limit" : "provider_or_quality" });
+    };
 
     for (const model of MODELS) {
+      if (remainingCalls <= 0) break;
       try {
         console.log(`ForgeAI edit trying model: ${model}`);
 
@@ -135,31 +142,21 @@ ${instruction}
           });
         }
 
-        if (updatedHtml.length >= 1200 && updatedHtml.toLowerCase().includes("<html")) {
-          return Response.json({
-            html: updatedHtml,
-            model,
-            qualityChecked: false,
-            qualityWarnings: [...quality.warnings, ...quality.errors],
-          });
-        }
-
-        lastError = new Error(`${model} returned invalid HTML.`);
+        reportFailure(model, new Error("Invalid HTML"));
       } catch (error) {
-        lastError = error;
-        console.error(`ForgeAI edit ${model} failed:`, error);
+        reportFailure(model, error);
       }
     }
 
     return Response.json(
       {
-        error: "All ForgeAI editing models are currently unavailable.",
+        error: rateLimited ? "The AI provider is temporarily busy. Please try again in about a minute." : "ForgeAI could not complete this edit. Please try again.",
 
       },
-      { status: 503 }
+      { status: rateLimited ? 429 : 503, ...(rateLimited ? { headers: { "Retry-After": "60" } } : {}) }
     );
   } catch (error) {
-    console.error("FORGEAI EDIT ERROR:", error);
+    console.error("FORGEAI EDIT ERROR");
 
     return Response.json(
       {

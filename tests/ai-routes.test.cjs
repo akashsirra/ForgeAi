@@ -40,7 +40,11 @@ function route(kind, options = {}) {
       calls.provider++;
       assert.equal(args.maxRetries,0);
       assert.ok(args.maxOutputTokens <= 12000);
-      return {text: options.invalid ? "invalid HTML" : html.replace("Demo website",kind === "edit" ? "Edited demo" : "Demo website")};
+      if (options.rateLimited || (options.firstRateLimited && calls.provider === 1)) {
+        throw Object.assign(new Error("Mock provider rate limit"), {statusCode:429});
+      }
+      if (options.firstTwoInvalid && calls.provider <= 2) return {text:"invalid HTML"};
+      return {text: options.invalid ? "invalid HTML" : (options.responsiveWidth ? html.replace("<style>", "<style>.container{width:100%;max-width:1200px} .card{border-width:1000px}") : html).replace("Demo website",kind === "edit" ? "Edited demo" : "Demo website")};
     } },
     "../../../lib/site-quality": quality,
   });
@@ -81,5 +85,45 @@ test("invalid provider output cannot trigger more than three calls per request",
     assert.equal(response.status,503);
     assert.equal(bad.calls.quota,1);
     assert.ok(bad.calls.provider > 0 && bad.calls.provider <= 3);
+  }
+});
+
+test("responsive maximum widths are accepted without a paid repair call", async () => {
+  for (const kind of ["generate","edit"]) {
+    const api = route(kind,{responsiveWidth:true});
+    const response = await api.run(kind === "generate" ? {prompt:"Build a website for Coffee Bean coffee shop"} : {html,instruction:"Change colors"});
+    assert.equal(response.status,200);
+    const result = await response.json();
+    assert.ok(quality.validateHtml(result.html).valid);
+    assert.equal(api.calls.provider,1);
+  }
+});
+test("actual oversized fixed widths are still rejected by quality validation", () => {
+  assert.equal(quality.validateHtml(html.replace("<style>","<style>.container{width:1200px}")).valid,false);
+  assert.equal(quality.validateHtml(html.replace("<style>","<style>.container{min-width:1200px}")).valid,false);
+  assert.equal(quality.validateHtml(html.replace("<body>",'<body style="width:1200px">')).valid,false);
+  assert.equal(quality.validateHtml(html.replace("<style>","<style>.container{max-width:1200px}")).valid,true);
+});
+test("invalid first model and repair leave a call for the fallback", async () => {
+  for (const kind of ["generate","edit"]) {
+    const api = route(kind,{firstTwoInvalid:true});
+    const response = await api.run(kind === "generate" ? {prompt:"Coffee Bean website"} : {html,instruction:"Edit heading"});
+    assert.equal(response.status,200);
+    assert.equal(api.calls.provider,3);
+    assert.ok(quality.validateHtml((await response.json()).html).valid);
+  }
+});
+test("provider throttling falls back or reports HTTP 429 without blaming the prompt", async () => {
+  for (const kind of ["generate","edit"]) {
+    const body = kind === "generate" ? {prompt:"Coffee Bean website"} : {html,instruction:"Edit heading"};
+    const fallback = route(kind,{firstRateLimited:true});
+    assert.equal((await fallback.run(body)).status,200);
+    assert.equal(fallback.calls.provider,2);
+    const blocked = route(kind,{rateLimited:true});
+    const response = await blocked.run(body);
+    assert.equal(response.status,429);
+    assert.equal(response.headers.get("Retry-After"),"60");
+    assert.match((await response.json()).error,/temporarily busy/i);
+    assert.ok(blocked.calls.provider<=3);
   }
 });

@@ -38,10 +38,16 @@ export function validateHtml(html: string): SiteQuality {
     errors.push("missing responsive CSS strategy");
   }
 
-  if (/min-width\s*:\s*\d{3,}px/i.test(html)) {
+  // Inspect CSS declarations, not substrings of other property names.
+  // max-width:1200px is a normal responsive container, not a fixed width.
+  const cssSources = [
+    ...Array.from(html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi), match => match[1]),
+    ...Array.from(html.matchAll(/\bstyle\s*=\s*(["'])([\s\S]*?)\1/gi), match => match[2]),
+  ].map(css => css.replace(/\/\*[\s\S]*?\*\//g, ""));
+  if (cssSources.some(css => /(?:^|[;{])\s*min-width\s*:\s*\d{3,}px\b/i.test(css))) {
     warnings.push("contains a potentially unsafe fixed minimum width");
   }
-  if (/(?:width|min-width)\s*:\s*\d{4,}px/i.test(html)) {
+  if (cssSources.some(css => /(?:^|[;{])\s*(?:width|min-width)\s*:\s*\d{4,}px\b/i.test(css))) {
     errors.push("contains an oversized fixed width");
   }
 
