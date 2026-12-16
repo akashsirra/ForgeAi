@@ -4,7 +4,10 @@ on:
   push:
     branches: [main, fix/forgeai-completion]
   pull_request:
-    branches: [main]
+    branches: [main, fix/forgeai-completion]
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -13,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -40,7 +45,7 @@ jobs:
             if curl -fsS http://127.0.0.1:3080/ -o /dev/null; then break; fi
             sleep 1
           done
-          for path in / /login /projects /pricing; do
+          for path in / /login /projects /projects/ci-smoke /pricing; do
             curl -fsS "http://127.0.0.1:3080$path" -o /dev/null
           done
           for path in generate edit; do
