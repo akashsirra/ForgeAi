@@ -9,6 +9,7 @@ import {
 } from "firebase/firestore";
 import { auth, db } from "../../../lib/firebase";
 import { downloadWebsite } from "../../../lib/download-website";
+import { verifiedDeploymentUrl } from "../../../lib/deployment-url";
 
 type Project = {
   id: string;
@@ -214,6 +215,8 @@ export default function ProjectWorkspace() {
     );
   }
 
+  const deploymentUrl = verifiedDeploymentUrl(project.deploymentUrl);
+
   return (
     <main className="min-h-screen bg-zinc-950 text-white">
       <header className="flex min-h-16 items-center justify-between border-b border-zinc-800 px-4 sm:px-6">
@@ -241,19 +244,15 @@ export default function ProjectWorkspace() {
             {saving ? "Saving..." : "💾 Save"}
           </button>
 
-          {project.deploymentUrl && (
-            <button
-              onClick={() =>
-                window.open(
-                  project.deploymentUrl,
-                  "_blank",
-                  "noopener,noreferrer"
-                )
-              }
+          {deploymentUrl && (
+            <a
+              href={deploymentUrl}
+              target="_blank"
+              rel="noopener noreferrer"
               className="rounded-xl bg-white px-4 py-2 text-sm font-semibold text-black hover:bg-zinc-200"
             >
               🌍 Live
-            </button>
+            </a>
           )}
         </div>
       </header>
@@ -302,9 +301,9 @@ export default function ProjectWorkspace() {
               {project.prompt}
             </div>
 
-            {project.deploymentUrl && (
+            {deploymentUrl && (
               <div className="mt-4 truncate text-xs text-emerald-400">
-                🌍 {project.deploymentUrl}
+                🌍 {deploymentUrl}
               </div>
             )}
           </div>
