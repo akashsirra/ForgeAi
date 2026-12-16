@@ -1,0 +1,36 @@
+name: Firestore rules emulator
+
+on:
+  push:
+    branches: [fix/forgeai-completion, main]
+    paths:
+      - 'docs/firestore-review.rules'
+      - 'firebase.emulator.json'
+      - 'tests/firestore.emulator.cjs'
+      - '.github/workflows/firestore-emulator.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: npm ci
+      - name: Install pinned emulator test tooling without changing lockfile
+        run: npm install --no-save --package-lock=false @firebase/rules-unit-testing@5.0.0
+      - name: Test local demo project only
+        run: npx --yes --package firebase-tools@15.0.0 firebase emulators:exec --project demo-forgeai-security --config firebase.emulator.json --only firestore "node --test tests/firestore.emulator.cjs"
