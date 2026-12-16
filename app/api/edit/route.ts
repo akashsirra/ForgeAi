@@ -1,3 +1,4 @@
+import { reserveAiRequest } from "../../../lib/ai-usage";
 import { requireAiUser } from "../../../lib/ai-auth";
 import { groq } from "@ai-sdk/groq";
 import { generateText } from "ai";
@@ -52,8 +53,8 @@ async function repairWithGroq(model: string, html: string, errors: string[]) {
 }
 
 export async function POST(req: Request) {
-  const denied = await requireAiUser(req);
-  if (denied) return denied;
+  const identity = await requireAiUser(req);
+  if (identity instanceof Response) return identity;
 
   try {
     const { html, instruction } = await req.json();
@@ -83,6 +84,9 @@ export async function POST(req: Request) {
         { status: 500 }
       );
     }
+
+    const limited = await reserveAiRequest(identity.uid);
+    if (limited) return limited;
 
     let lastError: unknown = null;
 
