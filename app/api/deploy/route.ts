@@ -77,7 +77,7 @@ export async function POST(req: Request) {
     const token = process.env.VERCEL_TOKEN;
     // A separate, static-only hosting project is required. Never fall back to the builder project.
     const configuredProjectId = process.env.FORGEAI_SITE_PROJECT_ID;
-    const builderProjectId = process.env.VERCEL_PROJECT_ID;
+    const builderProjectId = process.env.FORGEAI_BUILDER_PROJECT_ID;
     const siteProjectName = process.env.FORGEAI_SITE_PROJECT_NAME;
 
     if (!token || !configuredProjectId || !builderProjectId || !siteProjectName || configuredProjectId === builderProjectId) {
