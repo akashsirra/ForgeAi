@@ -9,12 +9,22 @@ export type BillingStatus = {
   currentPeriodEnd?: number | null;
 };
 
-export function getAppUrl(request?: Request) {
-  return (
-    process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") ||
-    request?.headers.get("origin")?.replace(/\/$/, "") ||
-    "http://localhost:3000"
-  );
+export function getAppUrl(_request?: Request) {
+  const configured = process.env.NEXT_PUBLIC_APP_URL;
+  if (!configured) throw new Error("Billing redirect origin is not configured.");
+  const url = new URL(configured);
+  if (url.protocol !== "https:" || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Billing redirect origin must be an approved HTTPS origin.");
+  }
+  return url.origin;
+}
+
+export function hasVerifiedPro(data?: Record<string, unknown>): boolean {
+  return Boolean(process.env.STRIPE_PRICE_ID && data?.verifiedStripePriceId === process.env.STRIPE_PRICE_ID &&
+    data.verifiedStripeLiveMode === true && data.plan === "pro" &&
+    (data.subscriptionStatus === "active" || data.subscriptionStatus === "trialing") &&
+    typeof data.currentPeriodEnd === "number" && data.currentPeriodEnd > Date.now() / 1000);
 }
 
 export async function getBillingStatus(userId: string): Promise<BillingStatus> {
@@ -22,12 +32,12 @@ export async function getBillingStatus(userId: string): Promise<BillingStatus> {
   const data = snapshot.data();
   const status = data?.subscriptionStatus;
 
-  if (data?.plan === "pro" && ["active", "trialing"].includes(status)) {
+  if (hasVerifiedPro(data)) {
     return {
       plan: "pro",
-      status,
-      subscriptionId: data.subscriptionId,
-      currentPeriodEnd: data.currentPeriodEnd ?? null,
+      status: status as "active" | "trialing",
+      subscriptionId: data?.subscriptionId,
+      currentPeriodEnd: data?.currentPeriodEnd ?? null,
     };
   }
 
@@ -46,7 +56,7 @@ export async function createCheckoutSession({
   const secret = process.env.STRIPE_SECRET_KEY;
   const priceId = process.env.STRIPE_PRICE_ID;
 
-  if (!secret || !priceId) {
+  if (!secret || !priceId || !process.env.STRIPE_WEBHOOK_SECRET || process.env.STRIPE_BILLING_ENABLED !== "true") {
     throw new Error("Stripe billing is not configured on the server.");
   }
 

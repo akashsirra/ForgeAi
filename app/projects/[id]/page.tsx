@@ -8,6 +8,7 @@ import {
   updateDoc,
 } from "firebase/firestore";
 import { auth, db } from "../../../lib/firebase";
+import { downloadWebsite } from "../../../lib/download-website";
 
 type Project = {
   id: string;
@@ -36,6 +37,8 @@ export default function ProjectWorkspace() {
 
     async function load() {
       try {
+        await auth.authStateReady();
+        if (cancelled) return;
         const user = auth.currentUser;
 
         if (!user) {
@@ -68,7 +71,7 @@ export default function ProjectWorkspace() {
         console.error(err);
         setError("Could not load project.");
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
@@ -228,6 +231,8 @@ export default function ProjectWorkspace() {
         </div>
 
         <div className="flex shrink-0 gap-2">
+          <button onClick={() => downloadWebsite(project.html, project.name)} className="rounded-xl border border-zinc-700 px-4 py-2 text-sm">Download HTML</button>
+
           <button
             onClick={saveProject}
             disabled={saving}

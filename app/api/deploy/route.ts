@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAdminAuth, getAdminDb } from "../../../lib/firebase-admin";
-import { FREE_DEPLOYMENTS_PER_MONTH, getBillingStatus } from "../../../lib/billing";
+import { FREE_DEPLOYMENTS_PER_MONTH, hasVerifiedPro } from "../../../lib/billing";
+import { createHash } from "node:crypto";
 
 const VERCEL_API = "https://api.vercel.com";
 const MAX_HTML_BYTES = 2_000_000;
@@ -41,11 +42,15 @@ function makeProjectSlug(name: string, suffix: string) {
   return `${base || "forgeai-site"}-${suffix.slice(0, 6)}`;
 }
 
-async function updateProjectDeployment(projectId: string, values: Record<string, unknown>) {
+async function updateProjectDeployment(projectId: string, userId: string, values: Record<string, unknown>) {
   try {
-    await getAdminDb().collection("projects").doc(projectId).update({
-      ...values,
-      updatedAt: new Date().toISOString(),
+    const db = getAdminDb();
+    const ref = db.collection("projects").doc(projectId);
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(ref);
+      if (snapshot.exists && snapshot.data()?.userId === userId) {
+        transaction.update(ref, { ...values, updatedAt: new Date().toISOString() });
+      }
     });
   } catch (error) {
     console.error("Could not update project deployment metadata:", error);
@@ -63,51 +68,20 @@ async function updateDeploymentRecord(deploymentRecordId: string, values: Record
   }
 }
 
-async function enforceDeploymentPlan(userId: string) {
-  // Keep the existing free behavior until Stripe is configured. Once a Stripe
-  // price is present, free users receive one production deployment per month.
-  if (!process.env.STRIPE_PRICE_ID || process.env.BILLING_ENFORCE !== "true") {
-    return { allowed: true, plan: "free" as const, remaining: null as number | null };
-  }
-
-  const billing = await getBillingStatus(userId);
-  if (billing.plan === "pro") {
-    return { allowed: true, plan: "pro" as const, remaining: null as number | null };
-  }
-
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  monthStart.setUTCHours(0, 0, 0, 0);
-  const startIso = monthStart.toISOString();
-
-  const snapshot = await getAdminDb()
-    .collection("deployments")
-    .where("userId", "==", userId)
-    .get();
-
-  const used = snapshot.docs.filter((item) => {
-    const createdAt = item.data()?.createdAt;
-    return typeof createdAt === "string" && createdAt >= startIso;
-  }).length;
-
-  const remaining = Math.max(FREE_DEPLOYMENTS_PER_MONTH - used, 0);
-  return {
-    allowed: remaining > 0,
-    plan: "free" as const,
-    remaining,
-  };
-}
-
 export async function POST(req: Request) {
   let projectId: string | null = null;
   let deploymentRecordId: string | null = null;
+  let authenticatedUid: string | null = null;
 
   try {
     const token = process.env.VERCEL_TOKEN;
-    const configuredProjectId = process.env.VERCEL_PROJECT_ID;
+    // A separate, static-only hosting project is required. Never fall back to the builder project.
+    const configuredProjectId = process.env.FORGEAI_SITE_PROJECT_ID;
+    const builderProjectId = process.env.FORGEAI_BUILDER_PROJECT_ID;
+    const siteProjectName = process.env.FORGEAI_SITE_PROJECT_NAME;
 
-    if (!token || !configuredProjectId) {
-      return NextResponse.json({ error: "Deployment service is not configured." }, { status: 500 });
+    if (!token || !configuredProjectId || !builderProjectId || !siteProjectName || configuredProjectId === builderProjectId) {
+      return NextResponse.json({ error: "Hosted deployment is not configured safely. Download your HTML instead." }, { status: 503 });
     }
 
     const authHeader = req.headers.get("authorization");
@@ -122,20 +96,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Invalid or expired authentication token." }, { status: 401 });
     }
 
-    const access = await enforceDeploymentPlan(decodedToken.uid);
-    if (!access.allowed) {
-      return NextResponse.json(
-        {
-          error: "Your free production deployment is used for this month. Upgrade to ForgeAI Pro to keep shipping.",
-          code: "PLAN_LIMIT",
-          plan: access.plan,
-          remaining: access.remaining,
-          upgradeUrl: "/pricing",
-        },
-        { status: 402 }
-      );
-    }
-
+    authenticatedUid = decodedToken.uid;
     let body: unknown;
     try {
       body = await req.json();
@@ -148,7 +109,10 @@ export async function POST(req: Request) {
       : {};
 
     const html = requestData.html;
-    projectId = typeof requestData.projectId === "string" ? requestData.projectId : null;
+    const requestedProjectId = typeof requestData.projectId === "string" ? requestData.projectId : null;
+    if (!requestedProjectId || !/^[A-Za-z0-9_-]{1,128}$/.test(requestedProjectId)) {
+      return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
+    }
 
     if (typeof html !== "string" || !html.trim()) {
       return NextResponse.json({ error: "No website HTML was provided." }, { status: 400 });
@@ -159,16 +123,17 @@ export async function POST(req: Request) {
     }
 
     const db = getAdminDb();
-    const deploymentRef = db.collection("deployments").doc();
-    deploymentRecordId = deploymentRef.id;
+    const month = new Date().toISOString().slice(0, 7);
+    const reservationId = createHash("sha256").update(JSON.stringify([decodedToken.uid, requestedProjectId, month, html])).digest("hex");
+    const deploymentRef = db.collection("deployments").doc(reservationId);
 
     let projectName = typeof requestData.name === "string" && requestData.name.trim()
       ? requestData.name.trim()
       : "ForgeAI Site";
-    let projectSlug = makeProjectSlug(projectName, deploymentRecordId);
+    let projectSlug = makeProjectSlug(projectName, requestedProjectId);
 
-    if (projectId) {
-      const projectSnapshot = await db.collection("projects").doc(projectId).get();
+    if (requestedProjectId) {
+      const projectSnapshot = await db.collection("projects").doc(requestedProjectId).get();
       if (!projectSnapshot.exists) {
         return NextResponse.json({ error: "Project not found." }, { status: 404 });
       }
@@ -178,30 +143,51 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "You do not have access to this project." }, { status: 403 });
       }
 
+      projectId = requestedProjectId;
       projectName = typeof project.name === "string" && project.name.trim() ? project.name.trim() : projectName;
-      projectSlug = typeof project.slug === "string" && project.slug ? project.slug : makeProjectSlug(projectName, projectId);
+      projectSlug = makeProjectSlug(projectName, projectId);
     }
 
-    await deploymentRef.set({
-      userId: decodedToken.uid,
-      projectId,
-      slug: projectSlug,
-      name: projectName,
-      status: "deploying",
-      deploymentUrl: null,
-      deploymentId: null,
-      error: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-
-    if (projectId) {
-      await updateProjectDeployment(projectId, {
-        slug: projectSlug,
-        deploymentStatus: "deploying",
-        deploymentError: null,
+    // Quota and deployment record are committed atomically before external work.
+    // Failed/unknown attempts consume quota: no automatic retry or refund.
+    const monthRef = db.collection("deploymentUsage").doc(decodedToken.uid).collection("months").doc(month);
+    const globalRef = db.collection("deploymentGlobalUsage").doc(month);
+    const projectRef = db.collection("projects").doc(requestedProjectId);
+    const reservation = await db.runTransaction(async (tx) => {
+      const [existing, owned, usage, total, billing] = await Promise.all([
+        tx.get(deploymentRef), tx.get(projectRef), tx.get(monthRef), tx.get(globalRef),
+        tx.get(db.collection("users").doc(decodedToken.uid)),
+      ]);
+      if (!owned.exists || owned.data()?.userId !== decodedToken.uid) return { kind: "forbidden" as const };
+      if (existing.exists) return { kind: "existing" as const, data: existing.data() };
+      const account = billing.data();
+      const pro = hasVerifiedPro(account);
+      const used = usage.data()?.used ?? 0;
+      const global = total.data()?.used ?? 0;
+      if (!Number.isSafeInteger(used) || used < 0 || used >= (pro ? 10 : FREE_DEPLOYMENTS_PER_MONTH) ||
+          !Number.isSafeInteger(global) || global < 0 || global >= 20) return { kind: "limited" as const };
+      const now = new Date().toISOString();
+      tx.set(monthRef, { used: used + 1, month }, { merge: true });
+      tx.set(globalRef, { used: global + 1, month }, { merge: true });
+      tx.create(deploymentRef, {
+        userId: decodedToken.uid, projectId: requestedProjectId, slug: projectSlug, name: projectName,
+        status: "deploying", deploymentUrl: null, deploymentId: null, error: null,
+        createdAt: now, updatedAt: now,
       });
+      tx.update(projectRef, { slug: projectSlug, deploymentStatus: "deploying", deploymentError: null, updatedAt: now });
+      return { kind: "reserved" as const, plan: pro ? "pro" : "free" };
+    });
+    if (reservation.kind === "forbidden") return NextResponse.json({ error: "Project access denied." }, { status: 403 });
+    if (reservation.kind === "limited") return NextResponse.json({ error: "Monthly hosting attempt limit reached. Download HTML instead." }, { status: 429 });
+    if (reservation.kind === "existing") {
+      const record = reservation.data;
+      if (record?.status === "live" && typeof record.deploymentUrl === "string" &&
+          /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(record.deploymentUrl)) {
+        return NextResponse.json({ success: true, url: record.deploymentUrl, projectId: requestedProjectId, deploymentId: record.deploymentId });
+      }
+      return NextResponse.json({ error: "This website version already has a deployment attempt. Check its status or export HTML." }, { status: 409 });
     }
+    deploymentRecordId = deploymentRef.id;
 
     const deploymentResponse = await vercelRequest(
       getConfiguredVercelPath("/v13/deployments?skipAutoDetectionConfirmation=1&forceNew=1"),
@@ -209,9 +195,9 @@ export async function POST(req: Request) {
       {
         method: "POST",
         body: JSON.stringify({
-          name: "forgeai",
+          name: siteProjectName,
           project: configuredProjectId,
-          target: "production",
+          // Omit target: Vercel defaults to a preview deployment, not production.
           files: [{ file: "index.html", data: html }],
         }),
       }
@@ -224,18 +210,21 @@ export async function POST(req: Request) {
       data = JSON.parse(deploymentText);
     } catch {
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: "Vercel returned an invalid response." });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentError: "Vercel returned an invalid response." });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentError: "Vercel returned an invalid response." });
       return NextResponse.json({ error: `Vercel returned an invalid response (${deploymentResponse.status}).` }, { status: 502 });
     }
 
     if (!deploymentResponse.ok) {
       const message = data?.error?.message || `Vercel deployment failed (${deploymentResponse.status}).`;
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", error: message });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentError: message });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentError: message });
       return NextResponse.json({ error: message }, { status: deploymentResponse.status });
     }
 
-    let deploymentUrl = data.url ? `https://${data.url}` : null;
+    const readyUrl = (result: { readyState?: string; url?: unknown }) =>
+      result.readyState === "READY" && typeof result.url === "string" && /^[a-z0-9-]+\.vercel\.app$/i.test(result.url)
+        ? `https://${result.url}` : null;
+    let deploymentUrl = readyUrl(data);
 
     if (!deploymentUrl && data.id) {
       for (let i = 0; i < 10; i++) {
@@ -243,11 +232,9 @@ export async function POST(req: Request) {
         const statusResponse = await vercelRequest(getConfiguredVercelPath(`/v13/deployments/${encodeURIComponent(data.id)}`), token);
         if (!statusResponse.ok) continue;
         const statusData = await statusResponse.json();
-        if (statusData.url) {
-          deploymentUrl = `https://${statusData.url}`;
-          data = statusData;
-          break;
-        }
+        data = statusData;
+        deploymentUrl = readyUrl(statusData);
+        if (deploymentUrl) break;
         if (["ERROR", "CANCELED"].includes(statusData.readyState)) {
           data = statusData;
           break;
@@ -260,26 +247,26 @@ export async function POST(req: Request) {
         ? "Vercel failed to build the deployment."
         : "Vercel accepted the deployment but did not return a usable URL yet.";
       await updateDeploymentRecord(deploymentRecordId, { status: "failed", deploymentId: data.id || null, error: deploymentError });
-      if (projectId) await updateProjectDeployment(projectId, { deploymentStatus: "failed", deploymentId: data.id || null, deploymentError });
+      if (projectId) await updateProjectDeployment(projectId, authenticatedUid!, { deploymentStatus: "failed", deploymentId: data.id || null, deploymentError });
       return NextResponse.json({ error: deploymentError, deploymentId: data.id || null, readyState: data.readyState || data.status || null }, { status: 502 });
     }
 
-    await updateDeploymentRecord(deploymentRecordId, {
-      status: "live",
-      deploymentId: data.id || null,
-      deploymentUrl,
-      error: null,
-    });
-
-    if (projectId) {
-      await updateProjectDeployment(projectId, {
-        slug: projectSlug,
-        deploymentStatus: "live",
-        deploymentId: data.id || null,
-        deploymentUrl,
-        deploymentError: null,
+    // Commit canonical metadata together, rechecking ownership in case the
+    // project was deleted or replaced while the hosting provider was building.
+    await db.runTransaction(async (transaction) => {
+      const snapshot = await transaction.get(projectRef);
+      if (!snapshot.exists || snapshot.data()?.userId !== decodedToken.uid) {
+        throw new Error("Project ownership changed during deployment.");
+      }
+      const updatedAt = new Date().toISOString();
+      transaction.update(deploymentRef, {
+        status: "live", deploymentId: data.id || null, deploymentUrl, error: null, updatedAt,
       });
-    }
+      transaction.update(projectRef, {
+        slug: projectSlug, deploymentStatus: "live", deploymentId: data.id || null,
+        deploymentUrl, deploymentError: null, updatedAt,
+      });
+    });
 
     return NextResponse.json({
       success: true,
@@ -289,7 +276,7 @@ export async function POST(req: Request) {
       projectId,
       slug: projectSlug,
       deploymentRecordId,
-      plan: access.plan,
+      plan: reservation.plan,
     });
   } catch (error) {
     console.error("DEPLOY API ERROR:", {
@@ -306,8 +293,8 @@ export async function POST(req: Request) {
       });
     }
 
-    if (projectId) {
-      await updateProjectDeployment(projectId, {
+    if (projectId && authenticatedUid) {
+      await updateProjectDeployment(projectId, authenticatedUid, {
         deploymentStatus: "failed",
         deploymentError: error instanceof Error && error.name === "AbortError" ? "Deployment service timed out." : "Unable to deploy the website.",
       });

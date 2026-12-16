@@ -1,3 +1,5 @@
+import { reserveAiRequest } from "../../../lib/ai-usage";
+import { requireAiUser } from "../../../lib/ai-auth";
 import { groq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 import { cleanHtml, hardenHtml, validateHtml } from "../../../lib/site-quality";
@@ -43,6 +45,7 @@ async function repairWithGroq(model: string, html: string, errors: string[]) {
   const result = await generateText({
     model: groq(model),
     maxOutputTokens: 12000,
+    maxRetries: 0,
     system: REPAIR_PROMPT,
     prompt: `Quality issues:\n${errors.map((item) => `- ${item}`).join("\n")}\n\nHTML:\n${html}`,
   });
@@ -51,6 +54,9 @@ async function repairWithGroq(model: string, html: string, errors: string[]) {
 }
 
 export async function POST(req: Request) {
+  const identity = await requireAiUser(req);
+  if (identity instanceof Response) return identity;
+
   try {
     const { html, instruction } = await req.json();
 
@@ -80,15 +86,26 @@ export async function POST(req: Request) {
       );
     }
 
+    const limited = await reserveAiRequest(identity.uid);
+    if (limited) return limited;
+
+    // Bound provider calls including fallback and repair attempts.
+    let remainingCalls = 3;
+    const call = async <T,>(work: () => Promise<T>): Promise<T> => {
+      if (remainingCalls <= 0) throw new Error("AI request call budget exhausted.");
+      remainingCalls--;
+      return work();
+    };
     let lastError: unknown = null;
 
     for (const model of MODELS) {
       try {
         console.log(`ForgeAI edit trying model: ${model}`);
 
-        const result = await generateText({
+        const result = await call(() => generateText({
           model: groq(model),
           maxOutputTokens: 12000,
+    maxRetries: 0,
           system: SYSTEM_PROMPT,
           prompt: `
 EXISTING WEBSITE:
@@ -97,14 +114,14 @@ ${html}
 USER EDITING REQUEST:
 ${instruction}
 `,
-        });
+        }));
 
         let updatedHtml = hardenHtml(result.text);
         let quality = validateHtml(updatedHtml);
 
         if (!quality.valid) {
           console.log(`ForgeAI edit repair required: ${quality.errors.join(", ")}`);
-          updatedHtml = hardenHtml(await repairWithGroq(model, updatedHtml, quality.errors));
+          updatedHtml = hardenHtml(await call(() => repairWithGroq(model, updatedHtml, quality.errors)));
           quality = validateHtml(updatedHtml);
         }
 
@@ -137,7 +154,7 @@ ${instruction}
     return Response.json(
       {
         error: "All ForgeAI editing models are currently unavailable.",
-        details: lastError instanceof Error ? lastError.message : undefined,
+
       },
       { status: 503 }
     );
@@ -146,7 +163,7 @@ ${instruction}
 
     return Response.json(
       {
-        error: error instanceof Error ? error.message : "AI editing failed.",
+        error: "AI editing failed. Please try again.",
       },
       { status: 500 }
     );

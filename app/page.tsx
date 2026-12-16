@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
@@ -13,6 +13,7 @@ import {
   where,
 } from "firebase/firestore";
 import { auth, db } from "../lib/firebase";
+import { downloadWebsite } from "../lib/download-website";
 
 type Project = {
   id: string;
@@ -31,10 +32,11 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [buildStage, setBuildStage] = useState(0);
   const [editing, setEditing] = useState(false);
+  const [deploying, setDeploying] = useState(false);
   const [error, setError] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
   const [showProjects, setShowProjects] = useState(false);
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [htmlHistory, setHtmlHistory] = useState<string[]>([]);
@@ -79,6 +81,8 @@ export default function Home() {
         setPrompt(project.prompt || "");
         setHtml(project.html || "");
         setCurrentProjectId(project.id || null);
+        setHtmlHistory(project.html ? [project.html] : []);
+        setHistoryIndex(project.html ? 0 : -1);
 
         sessionStorage.removeItem("forgeai-open-project");
       } catch {
@@ -86,7 +90,11 @@ export default function Home() {
       }
     }
 
+    let unsubscribeProjects: (() => void) | undefined;
     const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+      unsubscribeProjects?.();
+      unsubscribeProjects = undefined;
+      setProjects([]);
       setUser(currentUser);
       setAuthLoading(false);
 
@@ -100,7 +108,7 @@ export default function Home() {
         where("userId", "==", currentUser.uid)
       );
 
-      const unsubscribeProjects = onSnapshot(
+      unsubscribeProjects = onSnapshot(
         q,
         (snapshot) => {
           const loaded = snapshot.docs.map((item) => ({
@@ -117,10 +125,12 @@ export default function Home() {
         }
       );
 
-      return () => unsubscribeProjects();
     });
 
-    return () => unsubscribeAuth();
+    return () => {
+      unsubscribeProjects?.();
+      unsubscribeAuth();
+    };
   }, []);
 
   async function saveProject() {
@@ -186,7 +196,8 @@ export default function Home() {
   }
 
   async function build() {
-    if (!prompt.trim()) return;
+    if (!prompt.trim() || loading || authLoading) return;
+    if (!user) { setError("Sign in to build your website."); return; }
 
     setLoading(true);
     setBuildStage(1);
@@ -197,10 +208,12 @@ export default function Home() {
     const stageTimer3 = setTimeout(() => setBuildStage(4), 2500);
 
     try {
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/generate", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({ prompt }),
       });
@@ -236,6 +249,7 @@ export default function Home() {
   }
 
   async function deploy() {
+    if (deploying || loading || editing) return;
     if (!html) {
       setError("Build a website before deploying.");
       return;
@@ -246,74 +260,64 @@ export default function Home() {
       return;
     }
 
+    setDeploying(true);
     try {
       setError("");
 
-      const idToken = await user.getIdToken();
+      // Persist content first; only Firebase Admin may write deployment metadata.
+      const name = prompt.trim().slice(0, 40) || "Untitled ForgeAI Project";
+      let projectId = currentProjectId;
+      const now = new Date().toISOString();
+      if (projectId) {
+        await updateDoc(doc(db, "projects", projectId), {
+          name, prompt, html, updatedAt: now,
+        });
+      } else {
+        const saved = await addDoc(collection(db, "projects"), {
+          name, prompt, html, userId: user.uid, createdAt: now, updatedAt: now,
+        });
+        projectId = saved.id;
+        setCurrentProjectId(projectId);
+      }
 
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/deploy", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           Authorization: `Bearer ${idToken}`,
         },
-        body: JSON.stringify({ html }),
+        body: JSON.stringify({ html, projectId, name }),
       });
-
       const data = await res.json();
-
-      if (!res.ok) {
-        throw new Error(data.error || "Deployment failed.");
+      if (!res.ok) throw new Error(data.error || "Deployment failed.");
+      if (!data.success || typeof data.url !== "string" ||
+          !/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(data.url)) {
+        throw new Error("Deployment did not return a verified website URL.");
       }
-
-      if (!data.success || !data.url) {
-        throw new Error(
-          data.error ||
-          "Deployment was accepted but no website URL was returned."
-        );
-      }
-
-      if (currentProjectId) {
-        await updateDoc(doc(db, "projects", currentProjectId), {
-          deploymentUrl: data.url,
-          updatedAt: new Date().toISOString(),
-        });
-      } else {
-        const name =
-          prompt.trim().slice(0, 40) || "Untitled ForgeAI Project";
-
-        const newProject = await addDoc(collection(db, "projects"), {
-          name,
-          prompt,
-          html,
-          userId: user.uid,
-          deploymentUrl: data.url,
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-
-        setCurrentProjectId(newProject.id);
-      }
-
-      // Open only after the deployment API has explicitly succeeded.
       window.location.href = data.url;
     } catch (err) {
       console.error(err);
       setError(err instanceof Error ? err.message : "Deployment failed.");
+    } finally {
+      setDeploying(false);
     }
   }
 
   async function edit() {
-    if (!html || !instruction.trim()) return;
+    if (!html || !instruction.trim() || editing || authLoading) return;
+    if (!user) { setError("Sign in to edit your website."); return; }
 
     setEditing(true);
     setError("");
 
     try {
+      const idToken = await user.getIdToken();
       const res = await fetch("/api/edit", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          Authorization: `Bearer ${idToken}`,
         },
         body: JSON.stringify({
           html,
@@ -493,6 +497,8 @@ export default function Home() {
                 ↪️ Redo
               </button>
 
+              <button onClick={() => downloadWebsite(html, prompt.slice(0, 60))} className="rounded-lg border border-zinc-700 px-3 py-2 text-sm hover:bg-zinc-900">Download HTML</button>
+
               <button
                 onClick={saveProject}
                 className="rounded-lg border border-zinc-700 px-3 py-2 text-sm hover:bg-zinc-900"
@@ -531,10 +537,10 @@ export default function Home() {
 
           <button
             onClick={deploy}
-            disabled={!html}
+            disabled={!html || deploying || loading || editing}
             className="rounded-lg bg-white px-4 py-2 text-sm font-semibold text-black disabled:cursor-not-allowed disabled:opacity-40"
           >
-            🚀 Deploy
+            {deploying ? "Deploying..." : "🚀 Deploy"}
           </button>
         </div>
       </header>

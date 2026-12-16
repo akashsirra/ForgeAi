@@ -11,11 +11,17 @@ export default function PricingPage() {
   const [plan, setPlan] = useState<"free" | "pro">("free");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
-  const [billingReady, setBillingReady] = useState(true);
+  const [billingReady, setBillingReady] = useState(false);
+  const [checkoutAvailable, setCheckoutAvailable] = useState(false);
 
   useEffect(() => {
-    return onAuthStateChanged(auth, async (currentUser) => {
+    let active = true;
+    fetch("/api/health", { cache: "no-store" }).then(r => r.json()).then(data => {
+      if (active) setCheckoutAvailable(data?.configured?.billing === true);
+    }).catch(() => {});
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
+      setPlan("free");
       if (!currentUser) return;
 
       try {
@@ -25,15 +31,17 @@ export default function PricingPage() {
         });
         if (response.ok) {
           const data = await response.json();
-          setPlan(data.plan === "pro" ? "pro" : "free");
+          if (active && auth.currentUser?.uid === currentUser.uid) setPlan(data.plan === "pro" ? "pro" : "free");
         }
       } catch {
         // Safe default: free plan.
       }
     });
+    return () => { active = false; unsubscribe(); };
   }, []);
 
   async function startCheckout() {
+    if (!checkoutAvailable) return;
     if (!user) {
       window.location.href = "/login?next=/pricing";
       return;
@@ -107,7 +115,7 @@ export default function PricingPage() {
               <li>✓ AI website generation</li>
               <li>✓ Project saving</li>
               <li>✓ Live preview</li>
-              <li>✓ 1 production deployment / month</li>
+              <li>✓ 1 hosting attempt / month when available</li>
             </ul>
             <button onClick={() => (window.location.href = "/")} className="mt-8 w-full rounded-2xl border border-white/10 px-5 py-3.5 font-semibold hover:bg-white/5">
               Start building free
@@ -120,9 +128,9 @@ export default function PricingPage() {
             <div className="mt-3 text-4xl font-black">{proPrice}</div>
             <p className="mt-2 text-sm text-zinc-500">For freelancers, creators and people shipping real sites.</p>
             <ul className="mt-7 flex-1 space-y-3 text-sm font-medium text-zinc-800 sm:mt-8 sm:space-y-4">
-              <li>✓ Unlimited AI builds</li>
-              <li>✓ Unlimited production deployments</li>
-              <li>✓ Priority AI provider when configured</li>
+              <li>✓ AI builds within daily usage limits</li>
+              <li>✓ Up to 10 hosting attempts / month when available</li>
+              <li>✓ Standalone HTML export</li>
               <li>✓ Professional publishing workflow</li>
               <li>✓ Billing portal and subscription management</li>
             </ul>
@@ -131,8 +139,8 @@ export default function PricingPage() {
                 Manage subscription
               </button>
             ) : (
-              <button onClick={startCheckout} disabled={loading} className="mt-8 w-full rounded-2xl bg-black px-5 py-3.5 font-semibold text-white hover:bg-zinc-800 disabled:opacity-50">
-                {loading ? "Opening checkout…" : "Upgrade to Pro →"}
+              <button onClick={startCheckout} disabled={loading || !checkoutAvailable} className="mt-8 w-full rounded-2xl bg-black px-5 py-3.5 font-semibold text-white hover:bg-zinc-800 disabled:opacity-50">
+                {loading ? "Opening checkout…" : checkoutAvailable ? "Upgrade to Pro →" : "Pro checkout coming soon"}
               </button>
             )}
           </article>
@@ -158,7 +166,7 @@ export default function PricingPage() {
           <div className="mt-5 grid gap-5 sm:grid-cols-2">
             <div>
               <h3 className="text-sm font-semibold">Can I try it first?</h3>
-              <p className="mt-1 text-xs leading-5 text-zinc-500">Yes. The free plan includes generation, saving, preview and one production deployment each month.</p>
+              <p className="mt-1 text-xs leading-5 text-zinc-500">Yes. Free includes generation within daily limits, saving, preview and HTML export. Hosting availability and shared limits apply.</p>
             </div>
             <div>
               <h3 className="text-sm font-semibold">Can I cancel?</h3>
@@ -170,7 +178,7 @@ export default function PricingPage() {
             </div>
             <div>
               <h3 className="text-sm font-semibold">What if billing isn't live yet?</h3>
-              <p className="mt-1 text-xs leading-5 text-zinc-500">The upgrade button reports the configuration state instead of pretending a payment succeeded.</p>
+              <p className="mt-1 text-xs leading-5 text-zinc-500">Checkout stays unavailable until billing is configured and enabled.</p>
             </div>
           </div>
         </div>

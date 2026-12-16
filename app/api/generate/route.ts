@@ -1,3 +1,5 @@
+import { reserveAiRequest } from "../../../lib/ai-usage";
+import { requireAiUser } from "../../../lib/ai-auth";
 import { groq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 import { cleanHtml, hardenHtml, validateHtml } from "../../../lib/site-quality";
@@ -116,6 +118,7 @@ async function generateWithGroq(model: string, instructions: string, prompt: str
   const result = await generateText({
     model: groq(model),
     maxOutputTokens: 12000,
+    maxRetries: 0,
     system: instructions,
     prompt,
   });
@@ -184,6 +187,9 @@ async function qualityPipeline(
 }
 
 export async function POST(req: Request) {
+  const identity = await requireAiUser(req);
+  if (identity instanceof Response) return identity;
+
   try {
     const body = await req.json();
     const prompt = body?.prompt;
@@ -201,14 +207,24 @@ export async function POST(req: Request) {
       );
     }
 
+    const limited = await reserveAiRequest(identity.uid);
+    if (limited) return limited;
+
+    // Bound provider calls including fallback and repair attempts.
+    let remainingCalls = 3;
+    const call = async <T,>(work: () => Promise<T>): Promise<T> => {
+      if (remainingCalls <= 0) throw new Error("AI request call budget exhausted.");
+      remainingCalls--;
+      return work();
+    };
     let lastError: unknown = null;
 
     if (process.env.OPENAI_API_KEY) {
       try {
         console.log(`ForgeAI using ${ASTRA_MODEL}`);
         const result = await qualityPipeline(
-          () => generateWithAstra(SYSTEM_PROMPT, prompt),
-          repairHtmlWithAstra
+          () => call(() => generateWithAstra(SYSTEM_PROMPT, prompt)),
+          (html, errors) => call(() => repairHtmlWithAstra(html, errors))
         );
 
         return Response.json({
@@ -228,7 +244,7 @@ export async function POST(req: Request) {
       return Response.json(
         {
           error: "ForgeAI's primary AI provider failed and no Groq fallback is configured.",
-          details: lastError instanceof Error ? lastError.message : undefined,
+
         },
         { status: 503 }
       );
@@ -238,8 +254,8 @@ export async function POST(req: Request) {
       try {
         console.log(`ForgeAI fallback model: ${model}`);
         const result = await qualityPipeline(
-          () => generateWithGroq(model, SYSTEM_PROMPT, prompt),
-          (html, errors) => repairHtmlWithGroq(model, html, errors)
+          () => call(() => generateWithGroq(model, SYSTEM_PROMPT, prompt)),
+          (html, errors) => call(() => repairHtmlWithGroq(model, html, errors))
         );
 
         return Response.json({
@@ -258,14 +274,14 @@ export async function POST(req: Request) {
     return Response.json(
       {
         error: "ForgeAI could not produce a valid website this time. Please try again with a more specific prompt.",
-        details: lastError instanceof Error ? lastError.message : undefined,
+
       },
       { status: 503 }
     );
   } catch (error) {
     console.error("FORGEAI API ERROR:", error);
     return Response.json(
-      { error: error instanceof Error ? error.message : "AI generation failed." },
+      { error: "AI generation failed. Please try again." },
       { status: 500 }
     );
   }
