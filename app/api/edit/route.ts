@@ -1,3 +1,4 @@
+import { requireAiUser } from "../../../lib/ai-auth";
 import { groq } from "@ai-sdk/groq";
 import { generateText } from "ai";
 import { cleanHtml, hardenHtml, validateHtml } from "../../../lib/site-quality";
@@ -51,6 +52,9 @@ async function repairWithGroq(model: string, html: string, errors: string[]) {
 }
 
 export async function POST(req: Request) {
+  const denied = await requireAiUser(req);
+  if (denied) return denied;
+
   try {
     const { html, instruction } = await req.json();
 
@@ -137,7 +141,7 @@ ${instruction}
     return Response.json(
       {
         error: "All ForgeAI editing models are currently unavailable.",
-        details: lastError instanceof Error ? lastError.message : undefined,
+
       },
       { status: 503 }
     );
@@ -146,7 +150,7 @@ ${instruction}
 
     return Response.json(
       {
-        error: error instanceof Error ? error.message : "AI editing failed.",
+        error: "AI editing failed. Please try again.",
       },
       { status: 500 }
     );
