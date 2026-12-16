@@ -9,7 +9,8 @@ export async function GET() {
     billing: Boolean(
       process.env.STRIPE_SECRET_KEY &&
         process.env.STRIPE_PRICE_ID &&
-        process.env.STRIPE_WEBHOOK_SECRET
+        process.env.STRIPE_WEBHOOK_SECRET &&
+        process.env.STRIPE_BILLING_ENABLED === "true" && process.env.NEXT_PUBLIC_APP_URL
     ),
     auth: Boolean(
       process.env.FIREBASE_PROJECT_ID &&
