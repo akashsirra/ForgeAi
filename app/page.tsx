@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { onAuthStateChanged, signOut } from "firebase/auth";
+import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import {
   addDoc,
   collection,
@@ -34,7 +34,7 @@ export default function Home() {
   const [error, setError] = useState("");
   const [projects, setProjects] = useState<Project[]>([]);
   const [showProjects, setShowProjects] = useState(false);
-  const [user, setUser] = useState<any>(null);
+  const [user, setUser] = useState<User | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [htmlHistory, setHtmlHistory] = useState<string[]>([]);
@@ -79,6 +79,8 @@ export default function Home() {
         setPrompt(project.prompt || "");
         setHtml(project.html || "");
         setCurrentProjectId(project.id || null);
+        setHtmlHistory(project.html ? [project.html] : []);
+        setHistoryIndex(project.html ? 0 : -1);
 
         sessionStorage.removeItem("forgeai-open-project");
       } catch {
@@ -86,7 +88,11 @@ export default function Home() {
       }
     }
 
+    let unsubscribeProjects: (() => void) | undefined;
     const unsubscribeAuth = onAuthStateChanged(auth, (currentUser) => {
+      unsubscribeProjects?.();
+      unsubscribeProjects = undefined;
+      setProjects([]);
       setUser(currentUser);
       setAuthLoading(false);
 
@@ -100,7 +106,7 @@ export default function Home() {
         where("userId", "==", currentUser.uid)
       );
 
-      const unsubscribeProjects = onSnapshot(
+      unsubscribeProjects = onSnapshot(
         q,
         (snapshot) => {
           const loaded = snapshot.docs.map((item) => ({
@@ -117,10 +123,12 @@ export default function Home() {
         }
       );
 
-      return () => unsubscribeProjects();
     });
 
-    return () => unsubscribeAuth();
+    return () => {
+      unsubscribeProjects?.();
+      unsubscribeAuth();
+    };
   }, []);
 
   async function saveProject() {
