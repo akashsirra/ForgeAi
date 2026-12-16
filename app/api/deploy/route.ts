@@ -104,10 +104,13 @@ export async function POST(req: Request) {
 
   try {
     const token = process.env.VERCEL_TOKEN;
-    const configuredProjectId = process.env.VERCEL_PROJECT_ID;
+    // A separate, static-only hosting project is required. Never fall back to the builder project.
+    const configuredProjectId = process.env.FORGEAI_SITE_PROJECT_ID;
+    const builderProjectId = process.env.VERCEL_PROJECT_ID;
+    const siteProjectName = process.env.FORGEAI_SITE_PROJECT_NAME;
 
-    if (!token || !configuredProjectId) {
-      return NextResponse.json({ error: "Deployment service is not configured." }, { status: 500 });
+    if (!token || !configuredProjectId || !builderProjectId || !siteProjectName || configuredProjectId === builderProjectId) {
+      return NextResponse.json({ error: "Hosted deployment is not configured safely. Download your HTML instead." }, { status: 503 });
     }
 
     const authHeader = req.headers.get("authorization");
@@ -148,7 +151,10 @@ export async function POST(req: Request) {
       : {};
 
     const html = requestData.html;
-    projectId = typeof requestData.projectId === "string" ? requestData.projectId : null;
+    const requestedProjectId = typeof requestData.projectId === "string" ? requestData.projectId : null;
+    if (requestedProjectId && !/^[A-Za-z0-9_-]{1,128}$/.test(requestedProjectId)) {
+      return NextResponse.json({ error: "Invalid project ID." }, { status: 400 });
+    }
 
     if (typeof html !== "string" || !html.trim()) {
       return NextResponse.json({ error: "No website HTML was provided." }, { status: 400 });
@@ -167,8 +173,8 @@ export async function POST(req: Request) {
       : "ForgeAI Site";
     let projectSlug = makeProjectSlug(projectName, deploymentRecordId);
 
-    if (projectId) {
-      const projectSnapshot = await db.collection("projects").doc(projectId).get();
+    if (requestedProjectId) {
+      const projectSnapshot = await db.collection("projects").doc(requestedProjectId).get();
       if (!projectSnapshot.exists) {
         return NextResponse.json({ error: "Project not found." }, { status: 404 });
       }
@@ -178,8 +184,9 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: "You do not have access to this project." }, { status: 403 });
       }
 
+      projectId = requestedProjectId;
       projectName = typeof project.name === "string" && project.name.trim() ? project.name.trim() : projectName;
-      projectSlug = typeof project.slug === "string" && project.slug ? project.slug : makeProjectSlug(projectName, projectId);
+      projectSlug = makeProjectSlug(projectName, projectId);
     }
 
     await deploymentRef.set({
@@ -209,9 +216,9 @@ export async function POST(req: Request) {
       {
         method: "POST",
         body: JSON.stringify({
-          name: "forgeai",
+          name: siteProjectName,
           project: configuredProjectId,
-          target: "production",
+          // Omit target: Vercel defaults to a preview deployment, not production.
           files: [{ file: "index.html", data: html }],
         }),
       }
@@ -235,7 +242,10 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: message }, { status: deploymentResponse.status });
     }
 
-    let deploymentUrl = data.url ? `https://${data.url}` : null;
+    const readyUrl = (result: { readyState?: string; url?: unknown }) =>
+      result.readyState === "READY" && typeof result.url === "string" && /^[a-z0-9-]+\.vercel\.app$/i.test(result.url)
+        ? `https://${result.url}` : null;
+    let deploymentUrl = readyUrl(data);
 
     if (!deploymentUrl && data.id) {
       for (let i = 0; i < 10; i++) {
@@ -243,11 +253,9 @@ export async function POST(req: Request) {
         const statusResponse = await vercelRequest(getConfiguredVercelPath(`/v13/deployments/${encodeURIComponent(data.id)}`), token);
         if (!statusResponse.ok) continue;
         const statusData = await statusResponse.json();
-        if (statusData.url) {
-          deploymentUrl = `https://${statusData.url}`;
-          data = statusData;
-          break;
-        }
+        data = statusData;
+        deploymentUrl = readyUrl(statusData);
+        if (deploymentUrl) break;
         if (["ERROR", "CANCELED"].includes(statusData.readyState)) {
           data = statusData;
           break;
