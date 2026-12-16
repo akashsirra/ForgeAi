@@ -19,11 +19,12 @@ const id = createHash("sha256").update(JSON.stringify(["owner","project1",month,
 function harness(options={}) {
   const records = new Map([["projects/project1",{userId:options.otherOwner?"other":"owner",name:"Coffee Bean"}]]);
   if(options.record) records.set("deployments/"+id,options.record);
+  if(options.prior) records.set("deployments/old-version",options.prior);
   if(options.used) records.set("deploymentUsage/owner/months/"+month,{used:options.used});
   if(options.used) records.set("deploymentGlobalUsage/"+month,{used:options.used});
   const calls = {reads:0,posts:0,transactions:0};
   function ref(path) {
-    return {path,id:path.split("/").pop(),doc:n=>ref(path+"/"+n),collection:n=>ref(path+"/"+n),
+    return {path,id:path.split("/").pop(),doc:n=>ref(path+"/"+n),collection:n=>ref(path+"/"+n),where:(field,op,value)=>({get:async()=>({docs:[...records.entries()].filter(([k,v])=>k.startsWith(path+"/")&&v[field]===value).map(([k,v])=>({ref:ref(k),data:()=>v}))})}),
       get:async()=>({exists:records.has(path),data:()=>records.get(path)}),
       update:async v=>records.set(path,{...records.get(path),...v})};
   }
@@ -88,4 +89,29 @@ test("ambiguous failed deployments are not retried",async()=>{
   const h=harness({used:1,record:{userId:"owner",projectId:"project1",status:"failed",error:"Deployment service timed out.",deploymentId:null}});
   assert.equal((await h.run()).status,409);
   assert.equal(h.calls.posts,0);
+});
+
+const priorDenied = {userId:"owner",projectId:"project1",createdAt:new Date().toISOString(),status:"failed",error:"Not authorized",deploymentId:null};
+test("edited same project can transfer an explicitly rejected reservation",async()=>{
+  const h=harness({used:1,prior:priorDenied});
+  assert.equal((await h.run()).status,200);
+  assert.equal(h.records.get("deployments/old-version").status,"superseded");
+  assert.equal(h.records.get("deployments/"+id).authorizationRetryUsed,true);
+  assert.equal(h.records.get("deploymentUsage/owner/months/"+month).used,1);
+  assert.equal(h.records.get("deploymentGlobalUsage/"+month).used,1);
+  assert.equal(h.calls.posts,1);
+});
+test("edited project recovery cannot transfer another owner's or month's reservation",async()=>{
+  for(const prior of [{...priorDenied,userId:"other"},{...priorDenied,projectId:"other-project"},{...priorDenied,createdAt:"2000-01-01T00:00:00Z"},{...priorDenied,authorizationRetryUsed:true},{...priorDenied,deploymentId:"dpl_existing"},{...priorDenied,error:"Deployment service timed out."}]){
+    const h=harness({used:1,prior});
+    assert.equal((await h.run()).status,429);
+    assert.equal(h.calls.posts,0);
+  }
+});
+test("transferred reservation cannot be reused after a second authorization rejection",async()=>{
+  const h=harness({used:1,prior:priorDenied,reject:true});
+  assert.equal((await h.run()).status,502);
+  assert.equal((await h.run()).status,409);
+  assert.equal(h.calls.posts,1);
+  assert.equal(h.records.get("deployments/old-version").authorizationRetryUsed,true);
 });

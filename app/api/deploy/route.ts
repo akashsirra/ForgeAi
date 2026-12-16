@@ -188,14 +188,35 @@ export async function POST(req: Request) {
       const pro = hasVerifiedPro(account);
       const used = usage.data()?.used ?? 0;
       const global = total.data()?.used ?? 0;
-      if (!Number.isSafeInteger(used) || used < 0 || used >= (pro ? 10 : FREE_DEPLOYMENTS_PER_MONTH) ||
-          !Number.isSafeInteger(global) || global < 0 || global >= 20) return { kind: "limited" as const };
+      if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(global) || global < 0) {
+        return { kind: "limited" as const };
+      }
       const now = new Date().toISOString();
-      tx.set(monthRef, { used: used + 1, month }, { merge: true });
-      tx.set(globalRef, { used: global + 1, month }, { merge: true });
+      let recoveredAuthorization = false;
+      if (used >= (pro ? 10 : FREE_DEPLOYMENTS_PER_MONTH) || global >= 20) {
+        // Transfer an already-charged attempt to edited HTML only when the same
+        // project and owner had an explicit authorization rejection this month.
+        // Read and consume the original reservation atomically; no quota reset.
+        if (used < 1 || global < 1) return { kind: "limited" as const };
+        const priorAttempts = await tx.get(db.collection("deployments").where("projectId", "==", requestedProjectId));
+        const recoverable = priorAttempts.docs.find(snapshot => {
+          const record = snapshot.data();
+          return record.userId === decodedToken.uid && record.projectId === requestedProjectId &&
+            typeof record.createdAt === "string" && record.createdAt.slice(0, 7) === month &&
+            record.status === "failed" && !record.deploymentId && record.authorizationRetryUsed !== true &&
+            (record.errorCode === "provider_authorization" || record.error === "Not authorized");
+        });
+        if (!recoverable) return { kind: "limited" as const };
+        tx.update(recoverable.ref, { status: "superseded", authorizationRetryUsed: true, updatedAt: now });
+        recoveredAuthorization = true;
+      } else {
+        tx.set(monthRef, { used: used + 1, month }, { merge: true });
+        tx.set(globalRef, { used: global + 1, month }, { merge: true });
+      }
       tx.create(deploymentRef, {
         userId: decodedToken.uid, projectId: requestedProjectId, slug: projectSlug, name: projectName,
         status: "deploying", deploymentUrl: null, deploymentId: null, error: null,
+        authorizationRetryUsed: recoveredAuthorization,
         createdAt: now, updatedAt: now,
       });
       tx.update(projectRef, { slug: projectSlug, deploymentStatus: "deploying", deploymentError: null, updatedAt: now });
