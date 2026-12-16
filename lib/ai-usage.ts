@@ -20,7 +20,7 @@ export async function reserveAiRequest(uid: string): Promise<Response | null> {
     const limit = dailyAiLimit();
     const db = getAdminDb();
     const ref = db.collection("aiUsage").doc(uid).collection("days").doc(day);
-    const globalRef = db.collection("aiUsage").doc("global-budget-v1").collection("days").doc(day);
+    const globalRef = db.collection("aiGlobalUsage").doc(day);
     const allowed = await db.runTransaction(async (transaction) => {
       const [snapshot, globalSnapshot] = await Promise.all([transaction.get(ref), transaction.get(globalRef)]);
       const used = snapshot.data()?.used ?? 0;
