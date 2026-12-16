@@ -33,7 +33,7 @@ test("valid token is verified by Firebase", async () => {
     assert.equal(token, "verified-token");
     return { uid: "user-1" };
   }}));
-  assert.equal(await guard(request("Bearer verified-token")), null);
+  assert.deepEqual(await guard(request("Bearer verified-token")), { uid: "user-1" });
 });
 test("invalid token is rejected", async () => {
   const guard = loadAuth(() => ({ verifyIdToken: async () => { throw new Error("invalid"); } }));
