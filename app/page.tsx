@@ -46,6 +46,7 @@ export default function Home() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
+  const [showEntrance, setShowEntrance] = useState(true);
   const busy = loading || editing || deploying || saving;
 
   function pushHistory(newHtml: string) {
@@ -86,6 +87,8 @@ export default function Home() {
         setCurrentProjectId(project.id || null);
         setHtmlHistory(project.html ? [project.html] : []);
         setHistoryIndex(project.html ? 0 : -1);
+        // Returning to a saved project should restore the workspace directly.
+        setShowEntrance(false);
 
         sessionStorage.removeItem("forgeai-open-project");
       } catch {
@@ -370,6 +373,8 @@ export default function Home() {
 
   return (
     <main className="studio">
+      {showEntrance && <StudioEntrance onEnter={() => setShowEntrance(false)} />}
+      <div inert={showEntrance || undefined}>
       <div className="studio-top">
         <div className="studio-brand"><span className="studio-mark">F<span /></span><div><strong>ForgeAI</strong><small>CREATIVE STUDIO</small></div></div>
         <div className="studio-nav">
@@ -379,6 +384,7 @@ export default function Home() {
         {menuOpen && <div className="studio-menu">
           {user && <p>{user.email}</p>}
           <button onClick={() => { newProject(); setMenuOpen(false); }} disabled={busy}>New project</button>
+          <button disabled={busy} onClick={() => { setMenuOpen(false); setShowEntrance(true); }}>Replay opening</button>
           <a href="/pricing">Plans &amp; pricing</a>
           <a href="https://buymeacoffee.com/Ashu13" target="_blank" rel="noopener noreferrer">Support ForgeAI</a>
           {user ? <button disabled={busy} onClick={async () => { await signOut(auth); setMenuOpen(false); setHtml(""); setPrompt(""); setInstruction(""); setCurrentProjectId(null); setHtmlHistory([]); setHistoryIndex(-1); setView("workspace"); }}>Sign out</button> : <a href="/login">Sign in</a>}
@@ -427,7 +433,50 @@ export default function Home() {
         </section>
       </div>
       {showProjects && <div className="studio-overlay" onClick={()=>setShowProjects(false)}><section className="studio-dialog" role="dialog" aria-modal="true" aria-label="Saved projects" onClick={e=>e.stopPropagation()}><div className="studio-dialog-head"><h2>Your projects</h2><button className="studio-quiet" aria-label="Close projects" onClick={()=>setShowProjects(false)}>×</button></div>{!user?<a href="/login">Sign in to view your saved projects.</a>:projects.length===0?<p>No saved projects yet.</p>:<div className="studio-project-list">{projects.map(project=><div key={project.id}><button disabled={busy} onClick={()=>{if(!html || window.confirm("Open this project? Unsaved changes will be lost."))loadProject(project);}}><strong>{project.name}</strong><small>{new Date(project.createdAt).toLocaleDateString()}</small></button><button disabled={busy} aria-label={"Delete "+project.name} onClick={()=>deleteProject(project.id)}><StudioIcon name="trash"/></button></div>)}</div>}<a className="studio-all-projects" href="/projects">Open project library <StudioIcon name="arrow" /></a></section></div>}
+      </div>
     </main>
+  );
+}
+
+function StudioEntrance({ onEnter }: { onEnter: () => void }) {
+  const [opening, setOpening] = useState(false);
+  useEffect(() => {
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = previous; };
+  }, []);
+  useEffect(() => {
+    if (!opening) return;
+    const timer = window.setTimeout(onEnter, 920);
+    return () => window.clearTimeout(timer);
+  }, [opening, onEnter]);
+  function enter() {
+    if (opening) return;
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) onEnter();
+    else setOpening(true);
+  }
+  return (
+    <section className={"studio-entrance" + (opening ? " studio-entrance-opening" : "")} role="dialog" aria-modal="true" aria-labelledby="studio-entry-title" onKeyDown={e => { if (e.key === "Escape") onEnter(); }}>
+      <div className="studio-entry-shutter studio-entry-left" aria-hidden="true" />
+      <div className="studio-entry-shutter studio-entry-right" aria-hidden="true" />
+      <div className="studio-entry-content">
+        <div className="studio-entry-top"><div className="studio-brand"><span className="studio-mark">F<span /></span><div><strong>ForgeAI</strong><small>CREATIVE STUDIO</small></div></div><button className="studio-entry-skip" onClick={onEnter}>Skip intro <StudioIcon name="arrow" /></button></div>
+        <div className="studio-entry-center">
+          <div className="studio-entry-kicker"><span className="studio-dot" /> THE START OF SOMETHING</div>
+          <button className="studio-entry-window" onClick={enter} disabled={opening} aria-label="Open the studio window" autoFocus>
+            <div className="studio-entry-window-grid" aria-hidden="true" />
+            <div className="studio-entry-window-inner" aria-hidden="true"><div className="studio-entry-orbit studio-entry-orbit-one"/><div className="studio-entry-orbit studio-entry-orbit-two"/><div className="studio-entry-core"><StudioIcon name="spark" /></div></div>
+            <div className="studio-entry-glass studio-entry-glass-left" aria-hidden="true"><span>01 / IDEA</span><i /></div><div className="studio-entry-glass studio-entry-glass-right" aria-hidden="true"><span>02 / CREATE</span><i /></div>
+            <div className="studio-entry-window-label" aria-hidden="true"><span className="studio-dot"/> STUDIO ACCESS</div>
+          </button>
+          <h1 id="studio-entry-title">Ideas take <em>shape.</em></h1>
+          <p>Open a window into your next creation.</p>
+          <button className="studio-primary studio-entry-enter" onClick={enter} disabled={opening}>{opening ? "Opening studio…" : "Open the studio"}<StudioIcon name="arrow" /></button>
+          <small className="studio-entry-hint">Tap the window to begin</small>
+        </div>
+        <div className="studio-entry-footer"><span>FORGEAI / STUDIO 02</span><span><span className="studio-dot" /> READY TO CREATE</span></div>
+      </div>
+    </section>
   );
 }
 
