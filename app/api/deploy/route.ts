@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { getAdminAuth, getAdminDb } from "../../../lib/firebase-admin";
-import { FREE_DEPLOYMENTS_PER_MONTH, getBillingStatus } from "../../../lib/billing";
+import { FREE_DEPLOYMENTS_PER_MONTH } from "../../../lib/billing";
+import { createHash } from "node:crypto";
 
 const VERCEL_API = "https://api.vercel.com";
 const MAX_HTML_BYTES = 2_000_000;
@@ -67,41 +68,6 @@ async function updateDeploymentRecord(deploymentRecordId: string, values: Record
   }
 }
 
-async function enforceDeploymentPlan(userId: string) {
-  // Keep the existing free behavior until Stripe is configured. Once a Stripe
-  // price is present, free users receive one production deployment per month.
-  if (!process.env.STRIPE_PRICE_ID || process.env.BILLING_ENFORCE !== "true") {
-    return { allowed: true, plan: "free" as const, remaining: null as number | null };
-  }
-
-  const billing = await getBillingStatus(userId);
-  if (billing.plan === "pro") {
-    return { allowed: true, plan: "pro" as const, remaining: null as number | null };
-  }
-
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  monthStart.setUTCHours(0, 0, 0, 0);
-  const startIso = monthStart.toISOString();
-
-  const snapshot = await getAdminDb()
-    .collection("deployments")
-    .where("userId", "==", userId)
-    .get();
-
-  const used = snapshot.docs.filter((item) => {
-    const createdAt = item.data()?.createdAt;
-    return typeof createdAt === "string" && createdAt >= startIso;
-  }).length;
-
-  const remaining = Math.max(FREE_DEPLOYMENTS_PER_MONTH - used, 0);
-  return {
-    allowed: remaining > 0,
-    plan: "free" as const,
-    remaining,
-  };
-}
-
 export async function POST(req: Request) {
   let projectId: string | null = null;
   let deploymentRecordId: string | null = null;
@@ -131,20 +97,6 @@ export async function POST(req: Request) {
     }
 
     authenticatedUid = decodedToken.uid;
-    const access = await enforceDeploymentPlan(decodedToken.uid);
-    if (!access.allowed) {
-      return NextResponse.json(
-        {
-          error: "Your free production deployment is used for this month. Upgrade to ForgeAI Pro to keep shipping.",
-          code: "PLAN_LIMIT",
-          plan: access.plan,
-          remaining: access.remaining,
-          upgradeUrl: "/pricing",
-        },
-        { status: 402 }
-      );
-    }
-
     let body: unknown;
     try {
       body = await req.json();
@@ -171,13 +123,14 @@ export async function POST(req: Request) {
     }
 
     const db = getAdminDb();
-    const deploymentRef = db.collection("deployments").doc();
-    deploymentRecordId = deploymentRef.id;
+    const month = new Date().toISOString().slice(0, 7);
+    const reservationId = createHash("sha256").update(JSON.stringify([decodedToken.uid, requestedProjectId, month, html])).digest("hex");
+    const deploymentRef = db.collection("deployments").doc(reservationId);
 
     let projectName = typeof requestData.name === "string" && requestData.name.trim()
       ? requestData.name.trim()
       : "ForgeAI Site";
-    let projectSlug = makeProjectSlug(projectName, deploymentRecordId);
+    let projectSlug = makeProjectSlug(projectName, requestedProjectId);
 
     if (requestedProjectId) {
       const projectSnapshot = await db.collection("projects").doc(requestedProjectId).get();
@@ -195,26 +148,47 @@ export async function POST(req: Request) {
       projectSlug = makeProjectSlug(projectName, projectId);
     }
 
-    await deploymentRef.set({
-      userId: decodedToken.uid,
-      projectId,
-      slug: projectSlug,
-      name: projectName,
-      status: "deploying",
-      deploymentUrl: null,
-      deploymentId: null,
-      error: null,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    });
-
-    if (projectId) {
-      await updateProjectDeployment(projectId, authenticatedUid!, {
-        slug: projectSlug,
-        deploymentStatus: "deploying",
-        deploymentError: null,
+    // Quota and deployment record are committed atomically before external work.
+    // Failed/unknown attempts consume quota: no automatic retry or refund.
+    const monthRef = db.collection("deploymentUsage").doc(decodedToken.uid).collection("months").doc(month);
+    const globalRef = db.collection("deploymentGlobalUsage").doc(month);
+    const projectRef = db.collection("projects").doc(requestedProjectId);
+    const reservation = await db.runTransaction(async (tx) => {
+      const [existing, owned, usage, total, billing] = await Promise.all([
+        tx.get(deploymentRef), tx.get(projectRef), tx.get(monthRef), tx.get(globalRef),
+        tx.get(db.collection("users").doc(decodedToken.uid)),
+      ]);
+      if (!owned.exists || owned.data()?.userId !== decodedToken.uid) return { kind: "forbidden" as const };
+      if (existing.exists) return { kind: "existing" as const, data: existing.data() };
+      const account = billing.data();
+      const pro = Boolean(process.env.STRIPE_PRICE_ID && account?.plan === "pro" &&
+        ["active", "trialing"].includes(account.subscriptionStatus));
+      const used = usage.data()?.used ?? 0;
+      const global = total.data()?.used ?? 0;
+      if (!Number.isSafeInteger(used) || used < 0 || used >= (pro ? 10 : FREE_DEPLOYMENTS_PER_MONTH) ||
+          !Number.isSafeInteger(global) || global < 0 || global >= 20) return { kind: "limited" as const };
+      const now = new Date().toISOString();
+      tx.set(monthRef, { used: used + 1, month }, { merge: true });
+      tx.set(globalRef, { used: global + 1, month }, { merge: true });
+      tx.create(deploymentRef, {
+        userId: decodedToken.uid, projectId: requestedProjectId, slug: projectSlug, name: projectName,
+        status: "deploying", deploymentUrl: null, deploymentId: null, error: null,
+        createdAt: now, updatedAt: now,
       });
+      tx.update(projectRef, { slug: projectSlug, deploymentStatus: "deploying", deploymentError: null, updatedAt: now });
+      return { kind: "reserved" as const, plan: pro ? "pro" : "free" };
+    });
+    if (reservation.kind === "forbidden") return NextResponse.json({ error: "Project access denied." }, { status: 403 });
+    if (reservation.kind === "limited") return NextResponse.json({ error: "Monthly hosting attempt limit reached. Download HTML instead." }, { status: 429 });
+    if (reservation.kind === "existing") {
+      const record = reservation.data;
+      if (record?.status === "live" && typeof record.deploymentUrl === "string" &&
+          /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(record.deploymentUrl)) {
+        return NextResponse.json({ success: true, url: record.deploymentUrl, projectId: requestedProjectId, deploymentId: record.deploymentId });
+      }
+      return NextResponse.json({ error: "This website version already has a deployment attempt. Check its status or export HTML." }, { status: 409 });
     }
+    deploymentRecordId = deploymentRef.id;
 
     const deploymentResponse = await vercelRequest(
       getConfiguredVercelPath("/v13/deployments?skipAutoDetectionConfirmation=1&forceNew=1"),
@@ -280,7 +254,6 @@ export async function POST(req: Request) {
 
     // Commit canonical metadata together, rechecking ownership in case the
     // project was deleted or replaced while the hosting provider was building.
-    const projectRef = db.collection("projects").doc(requestedProjectId);
     await db.runTransaction(async (transaction) => {
       const snapshot = await transaction.get(projectRef);
       if (!snapshot.exists || snapshot.data()?.userId !== decodedToken.uid) {
@@ -304,7 +277,7 @@ export async function POST(req: Request) {
       projectId,
       slug: projectSlug,
       deploymentRecordId,
-      plan: access.plan,
+      plan: reservation.plan,
     });
   } catch (error) {
     console.error("DEPLOY API ERROR:", {
